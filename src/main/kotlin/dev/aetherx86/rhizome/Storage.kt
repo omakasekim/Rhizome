@@ -30,7 +30,7 @@ class PieceStore(
 
     private fun pathOf(file: TorrentFile): Path {
         var path = realRoot
-        for (part in file.path) path = path.resolve(part)
+        for (part in file.diskPath) path = path.resolve(part)
         if (!path.normalize().startsWith(realRoot)) throw IOException("path escapes the download folder: $path")
         return path
     }

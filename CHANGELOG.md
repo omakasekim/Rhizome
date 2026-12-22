@@ -3,6 +3,39 @@
 Versions follow this rule: a bug or security fix increments `0.0.X`, and new functionality
 or new platform support increments `0.X.0`.
 
+## [0.4.0] - 2026-12-22
+
+### Security
+
+- DNS rebinding on tracker requests. The tracker host was checked against `AddressPolicy` after one
+  lookup, but `java.net.http.HttpClient` looked the name up again when it connected, so a hostile DNS
+  server could answer with a public address for the check and `127.0.0.1` for the request. HTTP and
+  HTTPS announces and scrapes now go through a small built-in HTTP/1.1 client (`TrackerHttp`) that
+  connects to the address that was checked, while the `Host` header, TLS SNI and certificate
+  hostname check keep using the URL's name. Every resolved address is still checked, and UDP
+  trackers use the same single lookup (`TrackerNet.resolveChecked`). Redirects are still never
+  followed, the 1 MiB response cap stays, and a request now also has a 30 s overall deadline.
+  Failing-first tests in `RebindingTest`: a resolver that answers a public IP first and 127.0.0.1
+  after is looked up exactly once and only the public IP is dialed (HTTP and HTTPS scrape), the
+  name reaches the tracker in the `Host` header, and chunked replies are read.
+
+### Changed
+
+- File names that would overwrite each other on a case-insensitive or normalization-insensitive
+  filesystem (`A.txt` and `a.txt`, NFC and NFD spellings, a file `f` and a folder `F`) were written to
+  the same file on macOS and Windows. They are now detected when the torrent is loaded and the later
+  entry is stored as `a (1).txt` (`F (1)/` for a folder); folders that differ only in case are
+  merged. Names Windows cannot store, which used to make the whole torrent fail to load, are now
+  stored under a safe name instead: reserved names (`CON` to `CON_`, `nul.txt` to `nul_.txt`), a
+  trailing dot or space (`trailing.` to `trailing_`) and `< > : " | ? *` or control characters
+  (to `_`). The rules are the same on every platform. Names that could leave the download folder
+  (`..`, `.`, empty, `/`, `\`) are still refused. `TorrentFile.diskPath`, `Metainfo.renamedFiles`
+  and `Metainfo.renameWarnings()` expose the result; `verify` and `download` print a warning per
+  renamed file, and `info` shows the stored name (`disk_path` in `--json`). Test
+  `bothCollidingFilesKeepTheirExactBytesAfterDownload` downloads 13 clashing files over loopback
+  and checks each keeps its exact bytes; without the renaming it fails on macOS.
+- Peer ID prefix `-RZ0310-` to `-RZ0400-`.
+
 ## [0.3.1] - 2026-12-22
 
 ### Security

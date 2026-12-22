@@ -157,18 +157,32 @@ class FormatTest {
         val attacks = listOf(
             listOf(".."), listOf("..", "..", "etc", "passwd"), listOf("a", "..", "..", "b"), listOf("."),
             listOf(""), listOf("/etc/passwd"), listOf("a/b"), listOf("..\\..\\windows"), listOf("a\\b"),
-            listOf("C:"), listOf("C:\\Windows"), listOf("file:stream"), listOf("nul\u0000byte"),
-            listOf("line\nbreak"), listOf("CON"), listOf("con.txt"), listOf("NUL"), listOf("com1"), listOf("LPT9.log"),
-            listOf("trailing."), listOf("trailing "), emptyList(),
+            listOf("C:\\Windows"), emptyList(),
         )
         for (attack in attacks) {
             assertFailsWith<InvalidTorrent>("should reject $attack") { Metainfo.parse(withPaths(attack)) }
         }
-        for (name in listOf("..", ".", "", "a/b", "../x", "C:\\x", "CON")) {
+        for (name in listOf("..", ".", "", "a/b", "../x", "C:\\x")) {
             assertFailsWith<InvalidTorrent>("should reject name '$name'") {
                 Metainfo.parse(withPaths(listOf("ok"), name = name))
             }
         }
+    }
+
+    @Test
+    fun namesWindowsCannotStoreAreRenamedNotRefused() {
+        val renames = mapOf(
+            "C:" to "C_", "file:stream" to "file_stream", "nul\u0000byte" to "nul_byte", "line\nbreak" to "line_break",
+            "CON" to "CON_", "con.txt" to "con_.txt", "NUL" to "NUL_", "com1" to "com1_", "LPT9.log" to "LPT9_.log",
+            "trailing." to "trailing_", "trailing " to "trailing_", "<>\"|?*" to "______",
+        )
+        for ((name, stored) in renames) {
+            val meta = Metainfo.parse(withPaths(listOf(name)))
+            assertEquals(listOf("root", stored), meta.files[0].diskPath, name)
+            assertEquals(listOf("root", name), meta.files[0].path, name)
+            assertTrue(Metainfo.isSafeName(stored), stored)
+        }
+        assertEquals(listOf("CON_"), Metainfo.parse(withPaths(listOf("ok"), name = "CON")).files[0].diskPath.take(1))
     }
 
     @Test

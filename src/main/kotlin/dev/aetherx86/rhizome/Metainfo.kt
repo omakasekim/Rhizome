@@ -32,8 +32,16 @@ fun hexToBytes(text: String): ByteArray? {
     }
 }
 
-/** A file in a torrent, with its position in the torrent's single continuous byte stream. */
-class TorrentFile(val path: List<String>, val length: Long, val offset: Long)
+/**
+ * A file in a torrent, with its position in the torrent's single continuous byte stream.
+ *
+ * [path] is the name the torrent gives. [diskPath] is where it is stored, which differs only when
+ * the name cannot be written as is on every platform, or would land on the same file as an
+ * earlier entry on a case-insensitive or normalization-insensitive filesystem. See [DiskNames].
+ */
+class TorrentFile(val path: List<String>, val length: Long, val offset: Long, val diskPath: List<String> = path) {
+    val isRenamed: Boolean get() = diskPath != path
+}
 
 /**
  * A parsed `.torrent` file.
@@ -54,6 +62,15 @@ class Metainfo private constructor(
     val rawInfo: ByteArray,
 ) {
     val pieceCount: Int get() = pieceHashes.size / 20
+
+    /** Files stored under a different name than the torrent gives, in torrent order. */
+    val renamedFiles: List<TorrentFile> get() = files.filter { it.isRenamed }
+
+    /** One human-readable line per renamed file, for warning the user. */
+    fun renameWarnings(): List<String> = renamedFiles.map {
+        "\"${it.path.joinToString("/")}\" is stored as \"${it.diskPath.joinToString("/")}\"" +
+            " (it would clash with another file or is not a valid name on every platform)"
+    }
 
     fun pieceHash(index: Int): ByteArray = pieceHashes.copyOfRange(index * 20, index * 20 + 20)
 
@@ -125,7 +142,7 @@ class Metainfo private constructor(
             if (info !is BDict) throw InvalidTorrent("info must be a dictionary")
 
             val name = info.text("name") ?: throw InvalidTorrent("missing a name")
-            if (!isSafeName(name)) throw InvalidTorrent("unsafe name: $name")
+            if (!DiskNames.isWritable(name)) throw InvalidTorrent("unsafe name: $name")
 
             val pieceLength = info.int("piece length") ?: throw InvalidTorrent("missing the piece length")
             if (pieceLength !in 1..MAX_PIECE_LENGTH.toLong()) {
@@ -164,7 +181,7 @@ class Metainfo private constructor(
                     } ?: throw InvalidTorrent("a file entry has no path")
                     if (parts.isEmpty()) throw InvalidTorrent("a file entry has an empty path")
                     for (part in parts) {
-                        if (!isSafeName(part)) throw InvalidTorrent("unsafe file path: ${parts.joinToString("/")}")
+                        if (!DiskNames.isWritable(part)) throw InvalidTorrent("unsafe file path: ${parts.joinToString("/")}")
                     }
                     if (!seen.add(parts)) throw InvalidTorrent("duplicate file: ${parts.joinToString("/")}")
                     files.add(TorrentFile(listOf(name) + parts, length, total))
@@ -185,6 +202,11 @@ class Metainfo private constructor(
                 }
             }
             if (total <= 0) throw InvalidTorrent("the torrent holds no data")
+            val placed = DiskNames.assign(name, if (single != null) null else files.map { it.path.drop(1) })
+            for (i in files.indices) {
+                val file = files[i]
+                files[i] = TorrentFile(file.path, file.length, file.offset, placed[i])
+            }
 
             val pieces = hashes.size / 20
             val expected = (total + pieceLength - 1) / pieceLength

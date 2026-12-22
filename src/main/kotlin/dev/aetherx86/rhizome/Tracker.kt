@@ -11,12 +11,8 @@ import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLEncoder
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
 import java.nio.ByteBuffer
 import java.security.SecureRandom
-import java.time.Duration
 
 class TrackerError(message: String) : IOException(message)
 
@@ -75,12 +71,6 @@ object TrackerClient {
     private const val MAX_SCRAPE_HASHES = 64
     private val random = SecureRandom()
 
-    // Redirects stay off, since one could point a checked public URL at a private address.
-    private val http: HttpClient = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(10))
-        .followRedirects(HttpClient.Redirect.NEVER)
-        .build()
-
     /**
      * Announces to [url]. Unless [allowPrivate] is set, the tracker must be on a public address,
      * and the peers it returns are filtered the same way, because a hostile tracker chooses them
@@ -95,7 +85,8 @@ object TrackerClient {
         request: TrackerRequest,
         allowPrivateTracker: Boolean,
         allowPrivatePeers: Boolean,
-    ): TrackerResponse = dialable(announceUnfiltered(url, request, allowPrivateTracker), allowPrivatePeers)
+        net: TrackerNet = TrackerNet.SYSTEM,
+    ): TrackerResponse = dialable(announceUnfiltered(url, request, allowPrivateTracker, net), allowPrivatePeers)
 
     /** Drops peers on private, loopback, link-local and reserved addresses unless [allowPrivate]. */
     internal fun dialable(response: TrackerResponse, allowPrivate: Boolean): TrackerResponse =
@@ -105,7 +96,12 @@ object TrackerClient {
             TrackerResponse(response.intervalSeconds, response.peers.filter { AddressPolicy.isPublic(it.address) })
         }
 
-    private suspend fun announceUnfiltered(url: String, request: TrackerRequest, allowPrivate: Boolean): TrackerResponse =
+    private suspend fun announceUnfiltered(
+        url: String,
+        request: TrackerRequest,
+        allowPrivate: Boolean,
+        net: TrackerNet,
+    ): TrackerResponse =
         withContext(Dispatchers.IO) {
             val uri = try {
                 URI(url)
@@ -117,26 +113,19 @@ object TrackerClient {
                 throw TrackerError("unsupported tracker scheme: $scheme")
             }
             val host = uri.host ?: throw TrackerError("a tracker URL has no host: $url")
-            val addresses = try {
-                InetAddress.getAllByName(host)
-            } catch (e: java.net.UnknownHostException) {
-                throw TrackerError("cannot resolve tracker host $host")
-            }
-            if (!allowPrivate && addresses.any { !AddressPolicy.isPublic(it) }) {
-                throw TrackerError("refusing to contact a tracker on a private address: $host")
-            }
+            val address = net.resolveChecked(host, allowPrivate)
             if (scheme == "udp") {
                 val port = uri.port.takeIf { it in 1..65535 } ?: throw TrackerError("a UDP tracker needs a port")
-                announceUdp(InetSocketAddress(addresses[0], port), request)
+                announceUdp(InetSocketAddress(address, port), request)
             } else {
-                announceHttp(uri, request)
+                announceHttp(uri, address, net, request)
             }
         }
 
     /** Percent-encodes raw bytes, because hashes and peer ids are not text. */
     private fun encodeBytes(bytes: ByteArray): String = bytes.joinToString("") { "%%%02X".format(it) }
 
-    private fun announceHttp(uri: URI, request: TrackerRequest): TrackerResponse {
+    private fun announceHttp(uri: URI, address: InetAddress, net: TrackerNet, request: TrackerRequest): TrackerResponse {
         val query = buildString {
             append("info_hash=").append(encodeBytes(request.infoHash))
             append("&peer_id=").append(encodeBytes(request.peerId))
@@ -150,20 +139,13 @@ object TrackerClient {
         val separator = if (uri.rawQuery == null) "?" else "&"
         val target = URI.create(uri.toString() + separator + query)
         val response = try {
-            http.send(
-                HttpRequest.newBuilder(target).timeout(Duration.ofSeconds(15)).GET().build(),
-                HttpResponse.BodyHandlers.ofInputStream(),
-            )
+            TrackerHttp.get(target, address, net, MAX_RESPONSE_BYTES)
         } catch (e: IOException) {
             throw TrackerError("the tracker request failed: ${e.message}")
         }
-        if (response.statusCode() != 200) {
-            response.body().close()
-            throw TrackerError("the tracker answered with status ${response.statusCode()}")
-        }
-        val body = response.body().use { it.readNBytes(MAX_RESPONSE_BYTES + 1) }
-        if (body.size > MAX_RESPONSE_BYTES) throw TrackerError("the tracker response is too large")
-        return parseHttpResponse(body)
+        if (response.status != 200) throw TrackerError("the tracker answered with status ${response.status}")
+        if (response.tooLarge) throw TrackerError("the tracker response is too large")
+        return parseHttpResponse(response.body)
     }
 
     internal fun parseHttpResponse(body: ByteArray): TrackerResponse {
@@ -328,6 +310,13 @@ object TrackerClient {
         url: String,
         infoHashes: List<ByteArray>,
         allowPrivate: Boolean,
+    ): Map<String, TrackerScrape> = scrape(url, infoHashes, allowPrivate, TrackerNet.SYSTEM)
+
+    internal suspend fun scrape(
+        url: String,
+        infoHashes: List<ByteArray>,
+        allowPrivate: Boolean,
+        net: TrackerNet,
     ): Map<String, TrackerScrape> = withContext(Dispatchers.IO) {
         if (infoHashes.isEmpty() || infoHashes.size > MAX_SCRAPE_HASHES) {
             throw TrackerError("scrape expects between 1 and $MAX_SCRAPE_HASHES info hashes")
@@ -345,43 +334,29 @@ object TrackerClient {
             throw TrackerError("unsupported tracker scheme: $scheme")
         }
         val host = uri.host ?: throw TrackerError("a tracker URL has no host: $url")
-        val addresses = try {
-            InetAddress.getAllByName(host)
-        } catch (_: java.net.UnknownHostException) {
-            throw TrackerError("cannot resolve tracker host $host")
-        }
-        if (!allowPrivate && addresses.any { !AddressPolicy.isPublic(it) }) {
-            throw TrackerError("refusing to contact a tracker on a private address: $host")
-        }
+        val address = net.resolveChecked(host, allowPrivate)
         if (scheme == "udp") {
             val port = uri.port.takeIf { it in 1..65535 } ?: throw TrackerError("a UDP tracker needs a port")
-            scrapeUdp(InetSocketAddress(addresses[0], port), infoHashes)
+            scrapeUdp(InetSocketAddress(address, port), infoHashes)
         } else {
             val scrapeUri = scrapeUrl(url)
                 ?: throw TrackerError("tracker does not support BEP 48 scrape: $url")
-            scrapeHttp(scrapeUri, infoHashes)
+            scrapeHttp(scrapeUri, address, net, infoHashes)
         }
     }
 
-    private fun scrapeHttp(scrapeUri: URI, infoHashes: List<ByteArray>): Map<String, TrackerScrape> {
+    private fun scrapeHttp(scrapeUri: URI, address: InetAddress, net: TrackerNet, infoHashes: List<ByteArray>): Map<String, TrackerScrape> {
         val query = infoHashes.joinToString("&") { "info_hash=${encodeBytes(it)}" }
         val separator = if (scrapeUri.rawQuery == null) "?" else "&"
         val target = URI.create(scrapeUri.toString() + separator + query)
         val response = try {
-            http.send(
-                HttpRequest.newBuilder(target).timeout(Duration.ofSeconds(15)).GET().build(),
-                HttpResponse.BodyHandlers.ofInputStream(),
-            )
+            TrackerHttp.get(target, address, net, MAX_RESPONSE_BYTES)
         } catch (e: IOException) {
             throw TrackerError("the scrape request failed: ${e.message}")
         }
-        if (response.statusCode() != 200) {
-            response.body().close()
-            throw TrackerError("the tracker answered scrape with status ${response.statusCode()}")
-        }
-        val body = response.body().use { it.readNBytes(MAX_RESPONSE_BYTES + 1) }
-        if (body.size > MAX_RESPONSE_BYTES) throw TrackerError("the scrape response is too large")
-        return parseHttpScrapeResponse(body)
+        if (response.status != 200) throw TrackerError("the tracker answered scrape with status ${response.status}")
+        if (response.tooLarge) throw TrackerError("the scrape response is too large")
+        return parseHttpScrapeResponse(response.body)
     }
 
     internal fun parseHttpScrapeResponse(body: ByteArray): Map<String, TrackerScrape> {

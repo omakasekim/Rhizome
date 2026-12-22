@@ -53,9 +53,12 @@ rhizome verify photos.torrent --dir seed --json
 
 | Threat | Defense |
 | --- | --- |
-| A torrent names `../../.ssh/authorized_keys` | File names are checked on every platform's rules, rejecting traversal, separators, drive letters, reserved Windows names and control characters. |
+| A torrent names `../../.ssh/authorized_keys` | Names that could leave the download folder (`..`, `.`, empty, or containing `/` or `\`) are refused. |
+| A torrent names `A.txt` and `a.txt`, or `café` spelled in NFC and in NFD | On a case-insensitive disk (APFS, NTFS) these are one file and one would overwrite the other. The later entry is stored as `a (1).txt` instead, with a warning; pieces still map onto exactly the same bytes. A file and a folder that clash the same way are handled alike. |
+| A torrent names `CON`, `nul.txt`, `trailing.` or `what?.txt` | Names Windows cannot store are written under a safe name (`CON_`, `nul_.txt`, `trailing_`, `what_.txt`) on every platform, so the layout is the same everywhere. `rhizome info` shows each stored name. |
 | A folder in the download directory is a symbolic link | Writes refuse to follow links. |
 | A torrent's tracker URL points at `http://169.254.169.254/` or a router's admin page | Private, loopback and link-local addresses are refused unless `--allow-private` is set, and redirects are never followed. |
+| A tracker's DNS answers with a public address for the check and `127.0.0.1` for the connection (DNS rebinding) | The host is resolved once, every address it returns is checked, and the HTTP, HTTPS or UDP request goes to exactly that checked address. The `Host` header, TLS server name and certificate check still use the name from the URL. |
 | A peer sends corrupt data | Pieces stay in memory until their SHA-1 matches, so bad data never reaches the disk. Peers responsible for three bad pieces are dropped. |
 | A peer pushes data nobody asked for | Only blocks that were actually requested from that peer are accepted. |
 | A forged length asks for a huge allocation | Message, metadata and tracker response sizes are all capped before anything is allocated. |
@@ -84,7 +87,7 @@ magnet:       magnet:?xt=urn:btih:e3846f7e1a3ab3fdd4a23048ee61d21281ab451b
 ```
 
 Options: `--piece-length N` (bytes, or with a `K` or `M` suffix, a power of two from 16 KiB to 64 MiB),
-`--tracker URL` (repeatable) and `--private`. Symbolic links and unsafe file names are refused.
+`--tracker URL` (repeatable) and `--private`. Symbolic links and file names that are not valid on every platform are refused.
 
 `verify` hashes the data on disk and writes nothing. It exits with 0 when every piece checks out and 1
 otherwise.

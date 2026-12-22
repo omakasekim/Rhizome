@@ -14,7 +14,7 @@ import java.nio.file.Paths
 import java.util.BitSet
 import kotlin.system.exitProcess
 
-const val RHIZOME_VERSION = "0.3.1"
+const val RHIZOME_VERSION = "0.4.0"
 
 private val USAGE = """
     usage: rhizome <command> [options]
@@ -142,7 +142,7 @@ internal fun parseSize(text: String): Int {
 private fun fileCompletion(meta: Metainfo, verified: BitSet, root: Path): List<Boolean> = meta.files.map { file ->
     if (file.length == 0L) {
         var path = root
-        for (part in file.path) path = path.resolve(part)
+        for (part in file.diskPath) path = path.resolve(part)
         Files.exists(path)
     } else {
         val first = (file.offset / meta.pieceLength).toInt()
@@ -156,6 +156,14 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
     private fun emit(value: Map<String, Any?>) {
         out.println(Json.encode(value))
         out.flush()
+    }
+
+    /** Warns about files stored under another name. In JSON mode the warning goes to stderr too. */
+    private fun warnRenamed(meta: Metainfo, json: Boolean) {
+        for (line in meta.renameWarnings()) {
+            if (json) err.println(Json.encode(linkedMapOf("warning" to line))) else err.println("warning: $line")
+        }
+        err.flush()
     }
 
     private fun showInfo(options: Options) {
@@ -172,7 +180,9 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
                     "private" to meta.isPrivate,
                     "magnet" to meta.toMagnet(),
                     "trackers" to meta.trackers,
-                    "files" to meta.files.map { linkedMapOf("path" to it.path, "length" to it.length, "offset" to it.offset) },
+                    "files" to meta.files.map {
+                        linkedMapOf("path" to it.path, "disk_path" to it.diskPath, "length" to it.length, "offset" to it.offset)
+                    },
                 ),
             )
             return
@@ -183,7 +193,10 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
         out.println("private:      ${meta.isPrivate}")
         out.println("magnet:       ${meta.toMagnet()}")
         for (url in meta.trackers) out.println("tracker:      $url")
-        for (file in meta.files) out.println("file:         ${file.path.joinToString("/")} (${file.length} bytes)")
+        for (file in meta.files) {
+            val stored = if (file.isRenamed) ", stored as ${file.diskPath.joinToString("/")}" else ""
+            out.println("file:         ${file.path.joinToString("/")} (${file.length} bytes$stored)")
+        }
     }
 
     private fun showMagnet(options: Options) {
@@ -324,6 +337,7 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
         val meta = Metainfo.parse(File(path).readBytes())
         val root = Paths.get(options.single("--dir") ?: ".")
         if (!Files.isDirectory(root)) throw java.io.IOException("no such folder: $root")
+        warnRenamed(meta, options.json)
         val verified = PieceStore(meta, root, readOnly = true).use { it.verifyExisting() }
         val files = fileCompletion(meta, verified, root.toRealPath())
         val complete = verified.cardinality() == meta.pieceCount
@@ -337,7 +351,7 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
                     "piece_count" to meta.pieceCount,
                     "missing_pieces" to (0 until meta.pieceCount).filter { !verified[it] },
                     "files" to meta.files.zip(files).map { (file, done) ->
-                        linkedMapOf("path" to file.path, "length" to file.length, "complete" to done)
+                        linkedMapOf("path" to file.path, "disk_path" to file.diskPath, "length" to file.length, "complete" to done)
                     },
                 ),
             )
@@ -384,6 +398,7 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
                     }
                     dht.startMaintenance()
                 }
+                client.scope.launch { warnRenamed(session.awaitMetadata(), options.json) }
                 session.startDiscovery()
                 peers.forEach { session.connect(it) }
 
