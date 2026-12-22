@@ -3,6 +3,21 @@
 Versions follow this rule: a bug or security fix increments `0.0.X`, and new functionality
 or new platform support increments `0.X.0`.
 
+## [0.3.1] - 2026-12-22
+
+### Security
+
+- Peers returned by a tracker announce (HTTP and UDP) now pass the same `AddressPolicy` check as
+  peer exchange and DHT peers. Before, a hostile public tracker could list `127.0.0.1`, LAN or
+  `169.254.169.254` addresses and the client would open TCP connections to them and send a
+  BitTorrent handshake. `TrackerClient.announce(..., allowPrivate = false)` now returns only public
+  peers; `--allow-private` keeps every peer as before. New test
+  `trackerPeersOnPrivateAddressesAreNotDialed`.
+
+### Changed
+
+- Peer ID prefix `-RZ0300-` to `-RZ0310-`.
+
 ## [0.3.0] - 2026-11-26
 
 ### Added

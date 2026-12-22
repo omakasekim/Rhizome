@@ -81,7 +81,31 @@ object TrackerClient {
         .followRedirects(HttpClient.Redirect.NEVER)
         .build()
 
+    /**
+     * Announces to [url]. Unless [allowPrivate] is set, the tracker must be on a public address,
+     * and the peers it returns are filtered the same way, because a hostile tracker chooses them
+     * and would otherwise aim this client's connections at loopback or LAN services.
+     */
     suspend fun announce(url: String, request: TrackerRequest, allowPrivate: Boolean): TrackerResponse =
+        announce(url, request, allowPrivateTracker = allowPrivate, allowPrivatePeers = allowPrivate)
+
+    /** Tests reach a tracker on loopback while still checking the peer filter. */
+    internal suspend fun announce(
+        url: String,
+        request: TrackerRequest,
+        allowPrivateTracker: Boolean,
+        allowPrivatePeers: Boolean,
+    ): TrackerResponse = dialable(announceUnfiltered(url, request, allowPrivateTracker), allowPrivatePeers)
+
+    /** Drops peers on private, loopback, link-local and reserved addresses unless [allowPrivate]. */
+    internal fun dialable(response: TrackerResponse, allowPrivate: Boolean): TrackerResponse =
+        if (allowPrivate) {
+            response
+        } else {
+            TrackerResponse(response.intervalSeconds, response.peers.filter { AddressPolicy.isPublic(it.address) })
+        }
+
+    private suspend fun announceUnfiltered(url: String, request: TrackerRequest, allowPrivate: Boolean): TrackerResponse =
         withContext(Dispatchers.IO) {
             val uri = try {
                 URI(url)

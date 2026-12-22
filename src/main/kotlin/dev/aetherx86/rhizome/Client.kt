@@ -98,7 +98,7 @@ class RhizomeClient(val config: ClientConfig = ClientConfig(), val dht: DhtNode?
     internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val server = ServerSocket(config.port)
     private val sessions = ConcurrentHashMap<String, TorrentSession>()
-    val peerId: ByteArray = "-RZ0300-".toByteArray() + ByteArray(12).also { SecureRandom().nextBytes(it) }
+    val peerId: ByteArray = "-RZ0310-".toByteArray() + ByteArray(12).also { SecureRandom().nextBytes(it) }
     val port: Int get() = server.localPort
     internal val downloadLimiter: RateLimiter? =
         config.maxDownloadBytesPerSec.takeIf { it > 0L }?.let { RateLimiter(it) }

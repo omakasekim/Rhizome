@@ -573,6 +573,32 @@ class SwarmTest {
     }
 
     @Test
+    fun trackerPeersOnPrivateAddressesAreNotDialed() = runBlocking {
+        // A public tracker is hostile here: it names loopback, LAN and cloud metadata addresses
+        // as peers, so that this client would connect to services only it can reach.
+        val peers = java.io.ByteArrayOutputStream().apply {
+            for (ip in listOf("127.0.0.1", "10.0.0.5", "169.254.169.254", "192.168.1.1", "8.8.8.8")) {
+                write(InetAddress.getByName(ip).address)
+                write(byteArrayOf(0x1A, 0xE1.toByte()))
+            }
+        }.toByteArray()
+        val server = HttpServer.create(InetSocketAddress(loopback, 0), 0)
+        server.createContext("/announce") { exchange ->
+            val body = Bencode.encode(mapOf("interval" to 60, "peers" to peers))
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.start()
+        closers.add(AutoCloseable { server.stop(0) })
+        val request = TrackerRequest(ByteArray(20), ByteArray(20), 1, 0, 0, 0, null)
+        val url = "http://${loopback.hostAddress}:${server.address.port}/announce"
+        val filtered = TrackerClient.announce(url, request, allowPrivateTracker = true, allowPrivatePeers = false)
+        assertEquals(listOf("8.8.8.8"), filtered.peers.map { it.address.hostAddress })
+        val all = TrackerClient.announce(url, request, allowPrivate = true)
+        assertEquals(5, all.peers.size, "--allow-private keeps every peer")
+    }
+
+    @Test
     fun trackersCannotRedirectAroundThePolicy() = runBlocking {
         var internalHit = false
         val server = HttpServer.create(InetSocketAddress(loopback, 0), 0)

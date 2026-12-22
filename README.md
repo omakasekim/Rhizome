@@ -64,6 +64,7 @@ rhizome verify photos.torrent --dir seed --json
 | A forged DHT reply | A reply has to come from the address that was asked and carry its transaction id. |
 | Fake nodes try to flood the routing table | A node joins the table only after answering a ping, and a full bucket keeps its live contacts. |
 | An `announce_peer` lists a victim's address | Tokens tie an announce to the address that requested one. |
+| A tracker answers with peers on private addresses, such as `127.0.0.1` or `169.254.169.254` | Those peers are dropped before any connection unless `--allow-private` is set. |
 | A hostile DHT node names private addresses | Those addresses are dropped, so lookups cannot be aimed inside your network. |
 | A peer exchange message lists private addresses, or hundreds of victims | Private addresses are refused unless `--allow-private` is set, only the first 50 entries of a message are used, and messages faster than the agreed rate are ignored. |
 | A flood of fake DHT ids tries to push out real contacts | Newcomers wait in a replacement cache, and a contact is only replaced once it stops answering. |
