@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "dev.omakasekim.rhizome"
-version = "0.4.0"
+version = "0.4.1"
 
 repositories { mavenCentral() }
 
