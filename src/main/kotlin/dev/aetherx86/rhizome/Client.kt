@@ -9,7 +9,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.BufferedInputStream
@@ -23,6 +26,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.BitSet
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -54,6 +58,31 @@ private const val MAX_PENDING_UPLOADS = 512
 private const val MAX_STRIKES = 3
 private const val METADATA_PIECE_SIZE = 16 * 1024
 private const val MAX_METADATA_SIZE = 32 shl 20
+
+/** The most pieces a torrent can have, given that its metadata holds a 20-byte hash for each. */
+private const val MAX_PIECES = MAX_METADATA_SIZE / 20
+
+/** How many peers are asked for a magnet link's metadata at once, and when others get a turn as well. */
+private const val METADATA_PEERS = 3
+private const val METADATA_TURN_NANOS = 10_000_000_000L
+
+/** All unfinished metadata downloads together. Beyond it, the peer holding the most is dropped. */
+private const val MAX_METADATA_BUFFERED = 2L * MAX_METADATA_SIZE
+
+/** Connections that have not sent a handshake yet. More are refused, so that they cannot pile up. */
+private const val MAX_PENDING_INBOUND = 256
+
+/** Peer addresses waiting to be tried. */
+private const val MAX_CONNECT_QUEUE = 2_000
+
+/**
+ * Blocking socket calls that may wait at the same time. `Dispatchers.IO` alone stops at 64, which
+ * one busy torrent, or 64 strangers who connect and say nothing, would use up.
+ */
+private const val MAX_BLOCKED_CALLS = 4_096
+private const val DHT_INTERVAL_MILLIS = 5 * 60_000L
+private const val DHT_FIRST_RETRY_MILLIS = 2_000L
+private const val TRACKER_RETRY_SECONDS = 120
 private const val OUR_UT_METADATA_ID = 1
 private const val OUR_UT_PEX_ID = 2
 
@@ -67,7 +96,7 @@ class SessionStatus(
     val infoHash: String,
     /** Null until the metadata of a magnet link has arrived. */
     val name: String?,
-    /** One of `metadata`, `downloading` or `seeding`. */
+    /** One of `metadata`, `downloading`, `seeding` or `failed`. */
     val state: String,
     val piecesVerified: Int,
     val pieceCount: Int,
@@ -77,8 +106,10 @@ class SessionStatus(
     val uploaded: Long,
     val hashFailures: Int,
     val pexPeersLearned: Int,
+    /** Why the torrent stopped, if its state is `failed`. */
+    val error: String? = null,
 ) {
-    fun toMap(): Map<String, Any?> = linkedMapOf(
+    fun toMap(): Map<String, Any?> = linkedMapOf<String, Any?>(
         "info_hash" to infoHash,
         "name" to name,
         "state" to state,
@@ -90,14 +121,15 @@ class SessionStatus(
         "uploaded" to uploaded,
         "hash_failures" to hashFailures,
         "pex_peers_learned" to pexPeersLearned,
-    )
+    ).also { if (error != null) it["error"] = error }
 }
 
 /** A running BitTorrent client, listening for peers on one port. */
 class RhizomeClient(val config: ClientConfig = ClientConfig(), val dht: DhtNode? = null) : AutoCloseable {
-    internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(MAX_BLOCKED_CALLS))
     private val server = ServerSocket(config.port)
     private val sessions = ConcurrentHashMap<String, TorrentSession>()
+    private val pendingInbound = AtomicInteger()
     val peerId: ByteArray = "-RZ0400-".toByteArray() + ByteArray(12).also { SecureRandom().nextBytes(it) }
     val port: Int get() = server.localPort
     internal val downloadLimiter: RateLimiter? =
@@ -120,7 +152,14 @@ class RhizomeClient(val config: ClientConfig = ClientConfig(), val dht: DhtNode?
             val socket = try {
                 server.accept()
             } catch (_: java.io.IOException) {
-                return
+                // Closed, or out of file descriptors for the moment, which must not end listening.
+                if (!server.isClosed) delay(200)
+                continue
+            }
+            if (pendingInbound.incrementAndGet() > MAX_PENDING_INBOUND) {
+                pendingInbound.decrementAndGet()
+                runCatching { socket.close() }
+                continue
             }
             scope.launch { serveInbound(socket) }
         }
@@ -128,10 +167,21 @@ class RhizomeClient(val config: ClientConfig = ClientConfig(), val dht: DhtNode?
 
     private suspend fun serveInbound(socket: Socket) {
         try {
-            // An unauthenticated stranger has a short time to prove it is a real peer.
-            socket.soTimeout = config.connectTimeoutMillis
-            val input = DataInputStream(BufferedInputStream(socket.getInputStream()))
-            val handshake = Handshake.read(input)
+            // An unauthenticated stranger has a short time to prove it is a real peer. The timer
+            // covers the whole handshake, so sending it one byte at a time does not help.
+            val input: DataInputStream
+            val handshake: Handshake
+            val timer = scope.launch {
+                delay(config.connectTimeoutMillis.toLong())
+                runCatching { socket.close() }
+            }
+            try {
+                input = DataInputStream(BufferedInputStream(socket.getInputStream()))
+                handshake = Handshake.read(input)
+            } finally {
+                timer.cancel()
+                pendingInbound.decrementAndGet()
+            }
             val session = sessions[handshake.infoHash.toHex()]
             if (session == null) {
                 socket.close()
@@ -151,9 +201,18 @@ class RhizomeClient(val config: ClientConfig = ClientConfig(), val dht: DhtNode?
         return session
     }
 
-    /** Starts a torrent from a magnet link. Metadata is fetched from peers and then verified. */
+    internal fun remove(session: TorrentSession) {
+        sessions.remove(session.infoHash.toHex(), session)
+    }
+
+    /**
+     * Starts a torrent from a magnet link. Metadata is fetched from peers and then verified.
+     *
+     * The peers the link names (`x.pe`) are tried at once, if [ClientConfig.allowPrivateAddresses]
+     * permits their address. Its trackers are used once [TorrentSession.startDiscovery] is called.
+     */
     fun addMagnet(magnet: Magnet, directory: Path): TorrentSession {
-        val session = TorrentSession(this, magnet.infoHash, directory, null, magnet.trackers)
+        val session = TorrentSession(this, magnet.infoHash, directory, null, magnet.trackers, magnet.peers)
         check(sessions.putIfAbsent(magnet.infoHash.toHex(), session) == null) { "this torrent is already added" }
         session.start()
         return session
@@ -194,6 +253,12 @@ internal class PeerConnection(
     val pendingUploads = AtomicInteger()
     var strikes = 0
     var peerUtMetadataId = 0
+
+    /** How much metadata the peer says the torrent has, or 0. */
+    var metadataSize = 0
+
+    /** The metadata this peer has sent so far, while a magnet link is still without it. */
+    var metadata: MetadataDownload? = null
     var unchokedAt = 0L
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -210,16 +275,46 @@ internal class PeerConnection(
     }
 }
 
-/** One torrent, and all the peers exchanging it. Shared state is guarded by [lock]. */
+/**
+ * Metadata arriving from one peer, in order.
+ *
+ * Every peer fills its own copy. In a shared one, a single peer could stop everybody by lying about
+ * the size, sending one bad piece, or falling silent halfway.
+ */
+internal class MetadataDownload(val size: Int) {
+    val startedAt: Long = System.nanoTime()
+    private val received = java.io.ByteArrayOutputStream()
+    val nextPiece: Int get() = received.size() / METADATA_PIECE_SIZE
+    val buffered: Int get() = received.size()
+    val isComplete: Boolean get() = received.size() == size
+
+    fun add(data: ByteArray) = received.writeBytes(data)
+
+    fun toByteArray(): ByteArray = received.toByteArray()
+}
+
+/**
+ * One torrent, and all the peers exchanging it. Shared state is guarded by [lock].
+ *
+ * A session ends when it is closed, when its client is, or when it cannot go on, for example because
+ * the disk is full. [awaitComplete] and [awaitMetadata] then throw instead of waiting forever.
+ */
 class TorrentSession internal constructor(
     private val client: RhizomeClient,
     val infoHash: ByteArray,
     private val directory: Path,
     initialMeta: Metainfo?,
     private val extraTrackers: List<String> = emptyList(),
+    private val extraPeers: List<String> = emptyList(),
 ) : AutoCloseable {
+    private val scope = CoroutineScope(
+        client.scope.coroutineContext + SupervisorJob(client.scope.coroutineContext.job),
+    )
     private val lock = Mutex()
-    private val peers = LinkedHashSet<PeerConnection>()
+
+    /** Changed only with the lock held, and safe to read without it. */
+    private val peers = CopyOnWriteArraySet<PeerConnection>()
+    private val dialing = Semaphore(client.config.maxPeersPerTorrent.coerceAtLeast(1))
     private val connecting = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
@@ -231,9 +326,16 @@ class TorrentSession internal constructor(
     /** Pieces safely on disk. Only these are ever served, so peers cannot read a half-written piece. */
     private val servable = BitSet()
 
-    private var metadataSize = 0
-    private var metadataBuffer: ByteArray? = null
-    private var metadataMissing: BitSet? = null
+    @Volatile
+    private var closed = false
+
+    @Volatile
+    private var finished = false
+
+    /** Why the torrent stopped, such as a disk error, or null if nothing went wrong. */
+    @Volatile
+    var failure: Exception? = null
+        private set
 
     private val completed = CompletableDeferred<Unit>()
     private val metadataReady = CompletableDeferred<Metainfo>()
@@ -249,7 +351,7 @@ class TorrentSession internal constructor(
     /** How many pieces failed their hash check. */
     val hashFailures: Int get() = rejectedPieces.get()
 
-    val isComplete: Boolean get() = completed.isCompleted
+    val isComplete: Boolean get() = finished
 
     val peerCount: Int get() = peers.size
 
@@ -261,6 +363,7 @@ class TorrentSession internal constructor(
         val current = meta
         val verified = servable.cardinality()
         val state = when {
+            failure != null -> "failed"
             current == null -> "metadata"
             isComplete -> "seeding"
             else -> "downloading"
@@ -268,11 +371,14 @@ class TorrentSession internal constructor(
         return SessionStatus(
             infoHash.toHex(), current?.name, state, verified, current?.pieceCount ?: 0, progress(),
             peerCount, downloaded, uploaded, hashFailures, pexPeersLearned,
+            failure?.let { it.message ?: it.toString() },
         )
     }
 
+    /** Waits for a magnet link's metadata. Throws [failure] if the torrent fails first. */
     suspend fun awaitMetadata(): Metainfo = metadataReady.await()
 
+    /** Waits until every piece is verified and on disk. Throws [failure] if the torrent fails first. */
     suspend fun awaitComplete() = completed.await()
 
     /** Fraction of pieces verified and on disk, from 0 to 1. */
@@ -282,11 +388,56 @@ class TorrentSession internal constructor(
     }
 
     internal fun start() {
-        client.scope.launch {
-            meta?.let { current -> lock.withLock { initFromMetadata(current) } }
+        scope.launch {
+            meta?.let { current -> lock.withLock { tryInit(current) } }
             rotateChokes()
         }
-        client.scope.launch { pexLoop() }
+        scope.launch { pexLoop() }
+        if (meta == null) {
+            for (peer in extraPeers.distinct().take(MAX_PEX_PEERS)) scope.launch { connectNamed(peer) }
+            scope.launch {
+                while (meta == null) {
+                    delay(1_000)
+                    lock.withLock { requestMetadata() }
+                }
+            }
+        }
+    }
+
+    /** Connects to a `host:port` from a magnet link, whose author must not choose a private address. */
+    private fun connectNamed(text: String) {
+        val port = text.substringAfterLast(':').toIntOrNull()?.takeIf { it in 1..65535 } ?: return
+        val host = text.substringBeforeLast(':', "").removeSurrounding("[", "]").ifEmpty { return }
+        val address = try {
+            java.net.InetAddress.getByName(host)
+        } catch (_: java.net.UnknownHostException) {
+            return
+        }
+        if (client.config.allowPrivateAddresses || AddressPolicy.isPublic(address)) connect(InetSocketAddress(address, port))
+    }
+
+    /** Must be called with the lock held. Without a usable folder the torrent cannot go on. */
+    private fun tryInit(current: Metainfo) {
+        try {
+            initFromMetadata(current)
+        } catch (e: java.io.IOException) {
+            fail(e)
+        } catch (e: java.nio.file.InvalidPathException) {
+            fail(java.io.IOException("this system cannot store a file of that name: ${e.message}", e))
+        }
+    }
+
+    private fun fail(cause: Exception) {
+        if (closed) return
+        failure = cause
+        completed.completeExceptionally(cause)
+        metadataReady.completeExceptionally(cause)
+        shutDown()
+    }
+
+    private fun finish() {
+        finished = true
+        completed.complete(Unit)
     }
 
     /** Must be called with the lock held. */
@@ -300,7 +451,7 @@ class TorrentSession internal constructor(
         picker = newPicker
         meta = current
         metadataReady.complete(current)
-        if (newPicker.isComplete) completed.complete(Unit)
+        if (newPicker.isComplete) finish()
 
         // Peers connected before the metadata arrived can now be understood.
         for (peer in peers.toList()) {
@@ -323,17 +474,26 @@ class TorrentSession internal constructor(
     /** Connects to a peer. Duplicate addresses and connections over the limit are ignored. */
     fun connect(address: InetSocketAddress) {
         val key = address.toString()
-        if (peers.size >= client.config.maxPeersPerTorrent || !connecting.add(key)) return
-        client.scope.launch {
+        if (closed || peers.size >= client.config.maxPeersPerTorrent || connecting.size >= MAX_CONNECT_QUEUE) return
+        if (!connecting.add(key)) return
+        scope.launch {
             val socket = Socket()
             try {
-                if (lock.withLock { peers.any { it.listenAddress == address } }) return@launch
-                socket.connect(address, client.config.connectTimeoutMillis)
-                socket.soTimeout = client.config.connectTimeoutMillis
-                socket.getOutputStream().write(ownHandshake().encode())
-                socket.getOutputStream().flush()
-                val input = DataInputStream(BufferedInputStream(socket.getInputStream()))
-                val theirs = Handshake.read(input)
+                val input: DataInputStream
+                val theirs: Handshake
+                dialing.acquire()
+                try {
+                    if (peers.size >= client.config.maxPeersPerTorrent) return@launch
+                    if (peers.any { it.listenAddress == address }) return@launch
+                    socket.connect(address, client.config.connectTimeoutMillis)
+                    socket.soTimeout = client.config.connectTimeoutMillis
+                    socket.getOutputStream().write(ownHandshake().encode())
+                    socket.getOutputStream().flush()
+                    input = DataInputStream(BufferedInputStream(socket.getInputStream()))
+                    theirs = Handshake.read(input)
+                } finally {
+                    dialing.release()
+                }
                 if (!MessageDigest.isEqual(theirs.infoHash, infoHash)) {
                     throw ProtocolError("the peer answered for a different torrent")
                 }
@@ -341,6 +501,7 @@ class TorrentSession internal constructor(
             } catch (_: java.io.IOException) {
                 runCatching { socket.close() }
             } finally {
+                runCatching { socket.close() }
                 connecting.remove(key)
             }
         }
@@ -361,7 +522,7 @@ class TorrentSession internal constructor(
         socket.tcpNoDelay = true
         socket.soTimeout = client.config.idleTimeoutMillis
         val peer = PeerConnection(socket, theirs.peerId, theirs.supportsExtensions, weInitiated)
-        val writer = client.scope.launch {
+        val writer = scope.launch {
             val output = BufferedOutputStream(socket.getOutputStream())
             try {
                 if (!weInitiated) output.write(ownHandshake().encode())
@@ -387,7 +548,7 @@ class TorrentSession internal constructor(
                     disconnect(it)
                     it.close()
                 }
-                if (peers.size >= client.config.maxPeersPerTorrent) {
+                if (closed || peers.size >= client.config.maxPeersPerTorrent) {
                     false
                 } else {
                     peers.add(peer)
@@ -422,8 +583,12 @@ class TorrentSession internal constructor(
         } catch (_: RuntimeException) {
             // Peers are untrusted, so a bug reached through their input costs one connection.
         } finally {
-            lock.withLock { disconnect(peer) }
+            // Closed first, because waiting for the lock throws once the session is cancelled.
             peer.close()
+            lock.withLock {
+                disconnect(peer)
+                if (meta == null) requestMetadata()
+            }
         }
     }
 
@@ -446,6 +611,7 @@ class TorrentSession internal constructor(
             currentPicker.removeAvailability(peer.has)
         }
         peer.inFlight.clear()
+        peer.metadata = null
     }
 
     private fun sendExtensionHandshake(peer: PeerConnection) {
@@ -461,8 +627,10 @@ class TorrentSession internal constructor(
     }
 
     private fun checkPiece(piece: Int) {
-        val current = meta ?: return
-        if (piece !in 0 until current.pieceCount) throw ProtocolError("piece $piece does not exist")
+        // A magnet link does not know the count yet, but an index past any possible torrent would
+        // still make the set of the peer's pieces enormous.
+        val count = meta?.pieceCount ?: MAX_PIECES
+        if (piece !in 0 until count) throw ProtocolError("piece $piece does not exist")
     }
 
     private suspend fun handle(peer: PeerConnection, message: PeerMessage) {
@@ -498,7 +666,6 @@ class TorrentSession internal constructor(
             }
             is PeerMessage.Have -> lock.withLock {
                 checkPiece(message.piece)
-                if (message.piece < 0) throw ProtocolError("a negative piece index")
                 if (!peer.has[message.piece]) {
                     peer.has.set(message.piece)
                     picker?.addAvailability(message.piece)
@@ -511,7 +678,7 @@ class TorrentSession internal constructor(
                 peer.receivedBitfield = true
                 val current = meta
                 if (current == null) {
-                    if (message.bits.size > MAX_METADATA_SIZE) throw ProtocolError("a bitfield is too large")
+                    if (message.bits.size > (MAX_PIECES + 7) / 8) throw ProtocolError("a bitfield is too large")
                     peer.pendingBitfield = message.bits
                 } else {
                     val parsed = parseWireBitfield(message.bits, current.pieceCount)
@@ -586,13 +753,19 @@ class TorrentSession internal constructor(
                 }
                 is PiecePicker.Result.PieceDone -> {
                     val currentStore = requireNotNull(store)
-                    currentStore.write(result.piece, result.data)
+                    try {
+                        currentStore.write(result.piece, result.data)
+                    } catch (e: java.io.IOException) {
+                        // A full disk will not get better by asking other peers for the piece.
+                        fail(e)
+                        return
+                    }
                     servable.set(result.piece)
                     for (other in peers) {
                         other.send(PeerMessage.Have(result.piece))
                         updateInterest(other)
                     }
-                    if (currentPicker.isComplete) completed.complete(Unit)
+                    if (currentPicker.isComplete) finish()
                 }
             }
             for (other in peers) fill(other)
@@ -639,7 +812,7 @@ class TorrentSession internal constructor(
 
     /** Takes turns, so that waiting peers eventually get served and find out what they can give. */
     private suspend fun rotateChokes() {
-        while (client.scope.isActive) {
+        while (true) {
             delay(client.config.chokeRotationMillis)
             lock.withLock {
                 val waiting = peers.any { it.amChoking && it.peerInterested }
@@ -690,27 +863,32 @@ class TorrentSession internal constructor(
         val advertised = dict.int("metadata_size") ?: 0
         if (meta == null && peer.peerUtMetadataId != 0 && advertised > 0) {
             if (advertised > MAX_METADATA_SIZE) throw ProtocolError("metadata of $advertised bytes is too large")
-            if (metadataBuffer == null) {
-                metadataSize = advertised.toInt()
-                metadataBuffer = ByteArray(metadataSize)
-                val pieces = (metadataSize + METADATA_PIECE_SIZE - 1) / METADATA_PIECE_SIZE
-                metadataMissing = BitSet(pieces).apply { set(0, pieces) }
-            }
-            requestMetadata(peer)
+            peer.metadataSize = advertised.toInt()
+            requestMetadata()
         }
     }
 
-    /** Must be called with the lock held. */
-    private fun requestMetadata(peer: PeerConnection) {
-        val missing = metadataMissing ?: return
-        val piece = missing.nextSetBit(0)
-        if (piece < 0 || peer.peerUtMetadataId == 0) return
-        peer.send(
-            PeerMessage.Extended(
-                peer.peerUtMetadataId,
-                Bencode.encode(mapOf("msg_type" to 0, "piece" to piece)),
-            ),
-        )
+    /**
+     * Starts fetching metadata from another peer, unless enough were started a moment ago. So a few
+     * peers are normally enough, and slow or silent ones never keep the rest from being asked.
+     * Must be called with the lock held.
+     */
+    private fun requestMetadata() {
+        if (meta != null || closed) return
+        val now = System.nanoTime()
+        var recent = peers.count { peer -> peer.metadata?.let { now - it.startedAt < METADATA_TURN_NANOS } == true }
+        for (peer in peers) {
+            if (recent >= METADATA_PEERS) return
+            if (peer.metadata != null || peer.metadataSize == 0 || peer.peerUtMetadataId == 0) continue
+            peer.metadata = MetadataDownload(peer.metadataSize)
+            requestMetadataPiece(peer, 0)
+            recent++
+        }
+    }
+
+    private fun requestMetadataPiece(peer: PeerConnection, piece: Int) {
+        val request = Bencode.encode(mapOf("msg_type" to 0, "piece" to piece))
+        peer.send(PeerMessage.Extended(peer.peerUtMetadataId, request))
     }
 
     /** Must be called with the lock held. */
@@ -725,22 +903,21 @@ class TorrentSession internal constructor(
         when (dict.int("msg_type")) {
             0L -> serveMetadata(peer, piece)
             1L -> {
-                val missing = metadataMissing ?: return
-                val buffer = metadataBuffer ?: return
-                if (piece !in 0 until ((metadataSize + METADATA_PIECE_SIZE - 1) / METADATA_PIECE_SIZE).toLong()) {
-                    throw ProtocolError("metadata piece $piece does not exist")
+                val download = peer.metadata ?: return
+                if (piece != download.nextPiece.toLong()) throw ProtocolError("metadata piece $piece was not asked for")
+                val expected = minOf(METADATA_PIECE_SIZE, download.size - download.buffered)
+                if (payload.size - end != expected) throw ProtocolError("metadata piece $piece has the wrong size")
+                download.add(payload.copyOfRange(end, payload.size))
+                if (download.isComplete) {
+                    finishMetadata(peer, download.toByteArray())
+                    return
                 }
-                val data = payload.copyOfRange(end, payload.size)
-                val offset = piece.toInt() * METADATA_PIECE_SIZE
-                val expected = minOf(METADATA_PIECE_SIZE, metadataSize - offset)
-                if (data.size != expected) throw ProtocolError("metadata piece $piece has the wrong size")
-                if (!missing[piece.toInt()]) return
-                data.copyInto(buffer, offset)
-                missing.clear(piece.toInt())
-                if (missing.isEmpty) {
-                    finishMetadata(peer, buffer)
-                } else {
-                    requestMetadata(peer)
+                requestMetadataPiece(peer, download.nextPiece)
+                if (peers.sumOf { it.metadata?.buffered?.toLong() ?: 0L } > MAX_METADATA_BUFFERED) {
+                    peers.maxByOrNull { it.metadata?.buffered ?: 0 }?.let {
+                        it.metadata = null
+                        it.close()
+                    }
                 }
             }
             2L -> {}
@@ -751,23 +928,24 @@ class TorrentSession internal constructor(
     private fun finishMetadata(peer: PeerConnection, buffer: ByteArray) {
         // The hash is the only thing that makes this data trustworthy, so it is checked first.
         if (!MessageDigest.isEqual(sha1(buffer), infoHash)) {
-            metadataBuffer = null
-            metadataMissing = null
-            if (++peer.strikes >= MAX_STRIKES) peer.close()
+            peer.metadata = null
+            if (++peer.strikes >= MAX_STRIKES) {
+                peer.metadataSize = 0
+                peer.close()
+            }
             rejectedPieces.incrementAndGet()
+            requestMetadata()
             return
         }
+        for (other in peers) other.metadata = null
         val parsed = try {
             Metainfo.fromInfo(buffer, extraTrackers)
-        } catch (_: InvalidTorrent) {
-            // The hash matched, so this is the real metadata and it is simply unusable.
-            metadataBuffer = null
-            metadataMissing = null
+        } catch (e: InvalidTorrent) {
+            // The hash matched, so this is the real metadata and no other peer has a better one.
+            fail(e)
             return
         }
-        metadataBuffer = null
-        metadataMissing = null
-        initFromMetadata(parsed)
+        tryInit(parsed)
     }
 
     /** Must be called with the lock held. */
@@ -794,7 +972,7 @@ class TorrentSession internal constructor(
     private fun pexAllowed(): Boolean = meta?.isPrivate != true
 
     private suspend fun pexLoop() {
-        while (client.scope.isActive) {
+        while (true) {
             delay(client.config.pexIntervalMillis)
             lock.withLock { sendPex() }
         }
@@ -894,14 +1072,12 @@ class TorrentSession internal constructor(
 
     /** Runs periodic announces to every tracker and to the DHT, until the client closes. */
     fun startDiscovery() {
-        client.scope.launch {
-            val current = meta ?: metadataReady.await()
-            for (url in (current.trackers + extraTrackers).distinct()) {
-                client.scope.launch { trackerLoop(url) }
-            }
-        }
+        // A magnet link's own trackers are where its first peers come from, so they cannot wait for
+        // the metadata. The metadata itself never names trackers.
+        for (url in (meta?.trackers.orEmpty() + extraTrackers).distinct()) scope.launch { trackerLoop(url) }
         val node = client.dht ?: return
-        client.scope.launch {
+        scope.launch {
+            var retry = DHT_FIRST_RETRY_MILLIS
             while (isActive) {
                 // A private torrent (BEP 27) gets peers from its trackers only. A magnet link
                 // cannot know whether it is private until the metadata arrives.
@@ -911,35 +1087,67 @@ class TorrentSession internal constructor(
                     if (client.config.allowPrivateAddresses || AddressPolicy.isPublic(peer.address)) connect(peer)
                 }
                 node.announce(infoHash, client.port, found)
-                delay(5 * 60_000)
+                if (found.closest.isEmpty()) {
+                    // The node has not joined the network yet.
+                    delay(retry)
+                    retry = minOf(retry * 2, DHT_INTERVAL_MILLIS)
+                } else {
+                    retry = DHT_FIRST_RETRY_MILLIS
+                    delay(DHT_INTERVAL_MILLIS)
+                }
             }
         }
+    }
+
+    /** Bytes still missing. Before a magnet link's metadata arrives, any amount but none will do. */
+    private fun bytesLeft(): Long {
+        val current = meta ?: return METADATA_PIECE_SIZE.toLong()
+        var remaining = current.totalLength
+        for (piece in 0 until current.pieceCount) {
+            if (servable[piece]) remaining -= current.pieceSize(piece)
+        }
+        return remaining
     }
 
     private suspend fun trackerLoop(url: String) {
+        // What is already on disk has to be known first, or a seeder would announce as a leecher.
+        if (meta != null) metadataReady.await()
         var event: String? = "started"
-        while (client.scope.isActive) {
-            val left = meta?.let { current ->
-                var remaining = current.totalLength
-                for (piece in 0 until current.pieceCount) {
-                    if (servable[piece]) remaining -= current.pieceSize(piece)
-                }
-                remaining
-            } ?: 0
+        var completionSeen = isComplete
+        while (true) {
             val wait = try {
-                announce(url, left, event).intervalSeconds
-            } catch (_: TrackerError) {
-                120
+                val interval = announce(url, bytesLeft(), event).intervalSeconds
+                event = null
+                interval
             } catch (_: java.io.IOException) {
-                120
+                TRACKER_RETRY_SECONDS
             }
-            event = null
-            delay(wait.coerceIn(30, 3600) * 1000L)
+            val pause = wait.coerceIn(30, 3600) * 1000L
+            if (completionSeen) {
+                delay(pause)
+            } else if (withTimeoutOrNull(pause) { completed.await() } != null) {
+                // Told at once, so that the tracker counts a new seeder and leechers can find it.
+                completionSeen = true
+                if (event == null && downloaded > 0) event = "completed"
+            }
         }
     }
 
-    override fun close() {
-        for (peer in peers.toList()) peer.close()
+    private fun shutDown() {
+        closed = true
+        client.remove(this)
+        for (peer in peers) peer.close()
         store?.close()
+        scope.cancel()
+    }
+
+    /**
+     * Stops the torrent, and lets it be added again. Waiting calls end with a `CancellationException`
+     * unless what they wait for has already happened.
+     */
+    override fun close() {
+        completed.cancel()
+        metadataReady.cancel()
+        shutDown()
     }
 }

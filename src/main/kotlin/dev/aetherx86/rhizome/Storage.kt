@@ -21,7 +21,21 @@ class PieceStore(
     private val readOnly: Boolean = false,
 ) : AutoCloseable {
     private val realRoot: Path
-    private val handles = HashMap<Int, RandomAccessFile>()
+    private var closed = false
+
+    private class Handle(val file: RandomAccessFile, val writable: Boolean)
+
+    /** Open files, least recently used first. A torrent can have more files than a process may open. */
+    private val handles = object : LinkedHashMap<Int, Handle>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Handle>): Boolean {
+            if (size <= MAX_OPEN_FILES) return false
+            eldest.value.file.close()
+            return true
+        }
+    }
+
+    @get:Synchronized
+    internal val openFiles: Int get() = handles.size
 
     init {
         if (!readOnly) Files.createDirectories(root)
@@ -45,15 +59,19 @@ class PieceStore(
     }
 
     private fun open(index: Int, forWriting: Boolean): RandomAccessFile? {
-        handles[index]?.let { return it }
+        if (closed) throw IOException("the store is closed")
+        handles[index]?.let { if (it.writable || !forWriting) return it.file }
         val path = pathOf(meta.files[index])
         checkNoLinks(path)
         if (forWriting && readOnly) throw IOException("this store is read-only")
         if (!forWriting && !Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return null
         if (!readOnly) Files.createDirectories(path.parent)
         checkNoLinks(path)
-        val file = RandomAccessFile(path.toFile(), if (readOnly) "r" else "rw")
-        handles[index] = file
+        // Files that may only be read can still be seeded.
+        val writable = !readOnly && (forWriting || Files.isWritable(path))
+        val file = RandomAccessFile(path.toFile(), if (writable) "rw" else "r")
+        handles.remove(index)?.file?.close()
+        handles[index] = Handle(file, writable)
         return file
     }
 
@@ -74,6 +92,7 @@ class PieceStore(
     }
 
     /** Creates empty files, so that a zero-length file in the torrent still exists on disk. */
+    @Synchronized
     fun createEmptyFiles() {
         for ((index, file) in meta.files.withIndex()) {
             if (file.length == 0L) open(index, true)
@@ -84,6 +103,8 @@ class PieceStore(
     fun write(piece: Int, data: ByteArray) {
         forEachSpan(piece, 0, data.size) { index, inFile, offset, take ->
             val file = requireNotNull(open(index, true))
+            // What is left of a longer file of the same name is not part of the torrent.
+            if (file.length() > meta.files[index].length) file.setLength(meta.files[index].length)
             file.seek(inFile)
             file.write(data, offset, take)
         }
@@ -114,8 +135,13 @@ class PieceStore(
 
     @Synchronized
     override fun close() {
-        for (file in handles.values) runCatching { file.close() }
+        closed = true
+        for (handle in handles.values) runCatching { handle.file.close() }
         handles.clear()
+    }
+
+    private companion object {
+        const val MAX_OPEN_FILES = 64
     }
 }
 

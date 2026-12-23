@@ -9,6 +9,7 @@ import java.io.PrintStream
 import java.net.Inet6Address
 import java.net.InetSocketAddress
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.util.BitSet
@@ -50,6 +51,8 @@ private val USAGE = """
     Every command accepts --json, which prints machine-readable JSON instead of text.
     download prints one JSON object per line as it goes.
 """.trimIndent()
+
+private const val MAX_TORRENT_FILE = 256L shl 20
 
 private val DEFAULT_BOOTSTRAP = listOf(
     "router.bittorrent.com:6881",
@@ -120,6 +123,37 @@ private fun hostPort(text: String): InetSocketAddress {
     return InetSocketAddress(host, port)
 }
 
+/** The addresses given with `--bootstrap`, or the well-known ones. Unknown hosts are left out. */
+private fun bootstrapNodes(options: Options): List<InetSocketAddress> =
+    (options.values["--bootstrap"] ?: DEFAULT_BOOTSTRAP).map(::hostPort).filter { !it.isUnresolved }
+
+/** What went wrong with a file. The exceptions of `java.nio.file` have only the path as their message. */
+private fun describe(e: java.io.IOException): String = when (e) {
+    is java.nio.file.NoSuchFileException -> "no such file or folder: ${e.file}"
+    is java.nio.file.AccessDeniedException -> "permission denied: ${e.file}"
+    is java.nio.file.FileAlreadyExistsException -> "a file is in the way: ${e.file}"
+    else -> e.message ?: e.toString()
+}
+
+/** Reads a torrent file, refusing one too large to be a torrent before loading it. */
+private fun readTorrent(path: String): Metainfo {
+    val file = File(path)
+    if (file.length() > MAX_TORRENT_FILE) throw java.io.IOException("$path is too large to be a torrent file")
+    return Metainfo.parse(file.readBytes())
+}
+
+/**
+ * Makes text from a torrent or tracker safe to print on one line of a terminal. Control characters
+ * could move the cursor or run escape sequences, and bidirectional overrides make a name read as
+ * another one.
+ */
+internal fun printable(text: String): String = buildString(text.length) {
+    for (c in text) {
+        val hidden = c.isISOControl() || c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069' || c == '\u2028' || c == '\u2029'
+        append(if (hidden) '\uFFFD' else c)
+    }
+}
+
 private fun formatAddress(address: InetSocketAddress): String {
     val host = address.address?.hostAddress ?: address.hostString
     return if (address.address is Inet6Address) "[$host]:${address.port}" else "$host:${address.port}"
@@ -133,22 +167,20 @@ internal fun parseSize(text: String): Int {
         else -> 1L
     }
     val digits = if (multiplier == 1L) text else text.dropLast(1)
-    val value = digits.toLongOrNull()?.times(multiplier)
+    val value = digits.toLongOrNull()?.takeIf { it <= Int.MAX_VALUE }?.times(multiplier)
     require(value != null && value in 1..Int.MAX_VALUE) { "not a valid size: $text" }
     return value.toInt()
 }
 
-/** Whether every piece holding part of each file is verified. Empty files only need to exist. */
+/** Whether each file has the right length and every piece holding part of it is verified. */
 private fun fileCompletion(meta: Metainfo, verified: BitSet, root: Path): List<Boolean> = meta.files.map { file ->
-    if (file.length == 0L) {
-        var path = root
-        for (part in file.diskPath) path = path.resolve(part)
-        Files.exists(path)
-    } else {
-        val first = (file.offset / meta.pieceLength).toInt()
-        val last = ((file.offset + file.length - 1) / meta.pieceLength).toInt()
-        verified.nextClearBit(first) > last
-    }
+    var path = root
+    for (part in file.diskPath) path = path.resolve(part)
+    if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.size(path) != file.length) return@map false
+    if (file.length == 0L) return@map true
+    val first = (file.offset / meta.pieceLength).toInt()
+    val last = ((file.offset + file.length - 1) / meta.pieceLength).toInt()
+    verified.nextClearBit(first) > last
 }
 
 /** The command line. Output goes to [out] and errors to [err], so that it can run in-process. */
@@ -158,17 +190,19 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
         out.flush()
     }
 
+    private fun say(line: String) = out.println(printable(line))
+
     /** Warns about files stored under another name. In JSON mode the warning goes to stderr too. */
     private fun warnRenamed(meta: Metainfo, json: Boolean) {
         for (line in meta.renameWarnings()) {
-            if (json) err.println(Json.encode(linkedMapOf("warning" to line))) else err.println("warning: $line")
+            if (json) err.println(Json.encode(linkedMapOf("warning" to line))) else err.println(printable("warning: $line"))
         }
         err.flush()
     }
 
     private fun showInfo(options: Options) {
         val path = options.positional.singleOrNull() ?: throw IllegalArgumentException("which torrent file?")
-        val meta = Metainfo.parse(File(path).readBytes())
+        val meta = readTorrent(path)
         if (options.json) {
             emit(
                 linkedMapOf(
@@ -187,21 +221,21 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
             )
             return
         }
-        out.println("name:         ${meta.name}")
-        out.println("info hash:    ${meta.infoHash.toHex()}")
-        out.println("size:         ${meta.totalLength} bytes in ${meta.pieceCount} pieces of ${meta.pieceLength}")
-        out.println("private:      ${meta.isPrivate}")
-        out.println("magnet:       ${meta.toMagnet()}")
-        for (url in meta.trackers) out.println("tracker:      $url")
+        say("name:         ${meta.name}")
+        say("info hash:    ${meta.infoHash.toHex()}")
+        say("size:         ${meta.totalLength} bytes in ${meta.pieceCount} pieces of ${meta.pieceLength}")
+        say("private:      ${meta.isPrivate}")
+        say("magnet:       ${meta.toMagnet()}")
+        for (url in meta.trackers) say("tracker:      $url")
         for (file in meta.files) {
             val stored = if (file.isRenamed) ", stored as ${file.diskPath.joinToString("/")}" else ""
-            out.println("file:         ${file.path.joinToString("/")} (${file.length} bytes$stored)")
+            say("file:         ${file.path.joinToString("/")} (${file.length} bytes$stored)")
         }
     }
 
     private fun showMagnet(options: Options) {
         val path = options.positional.singleOrNull() ?: throw IllegalArgumentException("which torrent file?")
-        val meta = Metainfo.parse(File(path).readBytes())
+        val meta = readTorrent(path)
         val includeTrackers = "--no-trackers" !in options.flags
         val uri = meta.toMagnet(includeTrackers = includeTrackers)
         if (options.json) {
@@ -213,7 +247,7 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
                 ),
             )
         } else {
-            out.println(uri)
+            say(uri)
         }
     }
 
@@ -235,7 +269,7 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
                 trackers = extraTrackers.distinct()
             }
             else -> {
-                val meta = Metainfo.parse(File(target).readBytes())
+                val meta = readTorrent(target)
                 hash = meta.infoHash
                 trackers = (meta.trackers + extraTrackers).distinct()
             }
@@ -285,13 +319,13 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
                 ),
             )
         } else {
-            out.println("info hash:    $hex")
+            say("info hash:    $hex")
             for (row in results) {
                 val tracker = row["tracker"]
                 if (row["ok"] == true) {
-                    out.println("tracker:      $tracker  seeders=${row["complete"]} leechers=${row["incomplete"]} completed=${row["downloaded"]}")
+                    say("tracker:      $tracker  seeders=${row["complete"]} leechers=${row["incomplete"]} completed=${row["downloaded"]}")
                 } else {
-                    out.println("tracker:      $tracker  error: ${row["error"]}")
+                    say("tracker:      $tracker  error: ${row["error"]}")
                 }
             }
         }
@@ -302,6 +336,13 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
         val source = options.positional.singleOrNull() ?: throw IllegalArgumentException("which file or folder?")
         val target = options.single("--out") ?: throw IllegalArgumentException("create needs --out FILE")
         val pieceLength = options.single("--piece-length")?.let(::parseSize)
+        val existing = Paths.get(target)
+        if (Files.exists(existing) && Files.exists(Paths.get(source))) {
+            val real = existing.toRealPath()
+            require(Files.isDirectory(real) || !real.startsWith(Paths.get(source).toRealPath())) {
+                "--out $target would overwrite the data the torrent is made from"
+            }
+        }
         val bytes = TorrentCreator.create(
             Paths.get(source),
             pieceLength,
@@ -324,23 +365,23 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
                 ),
             )
         } else {
-            out.println("wrote $target")
-            out.println("info hash:    ${meta.infoHash.toHex()}")
-            out.println("size:         ${meta.totalLength} bytes in ${meta.pieceCount} pieces of ${meta.pieceLength}")
-            out.println("magnet:       magnet:?xt=urn:btih:${meta.infoHash.toHex()}")
+            say("wrote $target")
+            say("info hash:    ${meta.infoHash.toHex()}")
+            say("size:         ${meta.totalLength} bytes in ${meta.pieceCount} pieces of ${meta.pieceLength}")
+            say("magnet:       magnet:?xt=urn:btih:${meta.infoHash.toHex()}")
         }
     }
 
     /** Returns 0 if every piece checks out, and 1 otherwise. */
     private fun verify(options: Options): Int {
         val path = options.positional.singleOrNull() ?: throw IllegalArgumentException("which torrent file?")
-        val meta = Metainfo.parse(File(path).readBytes())
+        val meta = readTorrent(path)
         val root = Paths.get(options.single("--dir") ?: ".")
         if (!Files.isDirectory(root)) throw java.io.IOException("no such folder: $root")
         warnRenamed(meta, options.json)
         val verified = PieceStore(meta, root, readOnly = true).use { it.verifyExisting() }
         val files = fileCompletion(meta, verified, root.toRealPath())
-        val complete = verified.cardinality() == meta.pieceCount
+        val complete = verified.cardinality() == meta.pieceCount && files.all { it }
         if (options.json) {
             emit(
                 linkedMapOf(
@@ -356,9 +397,9 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
                 ),
             )
         } else {
-            out.println("pieces:       ${verified.cardinality()} of ${meta.pieceCount} verified")
+            say("pieces:       ${verified.cardinality()} of ${meta.pieceCount} verified")
             for ((file, done) in meta.files.zip(files)) {
-                out.println("${if (done) "ok        " else "incomplete"}    ${file.path.joinToString("/")}")
+                say("${if (done) "ok        " else "incomplete"}    ${file.path.joinToString("/")}")
             }
             out.println(if (complete) "complete" else "incomplete")
         }
@@ -370,6 +411,9 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
         val directory = Paths.get(options.single("--out") ?: ".")
         val allowPrivate = "--allow-private" in options.flags
         val peers = options.values["--peer"].orEmpty().map(::hostPort)
+        peers.firstOrNull { it.isUnresolved }?.let { throw java.io.IOException("cannot resolve peer ${it.hostString}") }
+        // Checked here, since a typo would otherwise only show as a download that never starts.
+        options.values["--bootstrap"].orEmpty().forEach { hostPort(it) }
         val port = options.single("--port")?.let { text ->
             text.toIntOrNull()?.takeIf { it in 0..65535 } ?: throw IllegalArgumentException("not a valid port: $text")
         } ?: 0
@@ -385,25 +429,33 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
         try {
             RhizomeClient(config, dht).use { client ->
                 if (options.json) emit(linkedMapOf("event" to "listening", "port" to client.port))
-                else out.println("listening on port ${client.port}")
+                else say("listening on port ${client.port}")
                 val session = if (target.startsWith("magnet:")) {
                     client.addMagnet(Magnet.parse(target), directory)
                 } else {
-                    client.add(Metainfo.parse(File(target).readBytes()), directory)
+                    client.add(readTorrent(target), directory)
                 }
                 if (dht != null) {
-                    val bootstrap = options.values["--bootstrap"] ?: DEFAULT_BOOTSTRAP
                     client.scope.launch {
-                        dht.bootstrap(bootstrap.mapNotNull { runCatching { hostPort(it) }.getOrNull() })
+                        // Tried again until it works, for a machine that is not online yet.
+                        while (true) {
+                            dht.bootstrap(bootstrapNodes(options))
+                            if (dht.table.size > 0) break
+                            delay(10_000)
+                        }
                     }
                     dht.startMaintenance()
                 }
-                client.scope.launch { warnRenamed(session.awaitMetadata(), options.json) }
+                client.scope.launch {
+                    // A torrent that fails before its metadata arrives is reported below.
+                    runCatching { session.awaitMetadata() }.getOrNull()?.let { warnRenamed(it, options.json) }
+                }
                 session.startDiscovery()
                 peers.forEach { session.connect(it) }
 
                 while (!session.isComplete) {
-                    delay(1000)
+                    // Throws if the torrent cannot go on, for example because the disk is full.
+                    withTimeoutOrNull(1000) { session.awaitComplete() }
                     val status = session.status()
                     if (options.json) {
                         emit(linkedMapOf<String, Any?>("event" to "progress") + status.toMap())
@@ -420,10 +472,10 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
                     }
                 }
                 if (options.json) emit(linkedMapOf<String, Any?>("event" to "complete") + session.status().toMap())
-                else out.println("complete: every piece is verified and on disk")
+                else say("complete: every piece is verified and on disk")
                 if ("--exit-when-done" !in options.flags) {
                     if (options.json) emit(linkedMapOf("event" to "seeding"))
-                    else out.println("seeding, press Ctrl-C to stop")
+                    else say("seeding, press Ctrl-C to stop")
                     while (true) {
                         delay(60_000)
                         if (options.json) emit(linkedMapOf<String, Any?>("event" to "progress") + session.status().toMap())
@@ -440,9 +492,9 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
         require(hash != null && hash.size == 20) { "expected a 40 character hex info hash" }
         val allowPrivate = "--allow-private" in options.flags
         DhtNode(allowPrivateAddresses = allowPrivate).use { node ->
-            val bootstrap = options.values["--bootstrap"] ?: DEFAULT_BOOTSTRAP
+            val bootstrap = bootstrapNodes(options)
             val joined = withTimeoutOrNull(15_000) {
-                node.bootstrap(bootstrap.mapNotNull { runCatching { hostPort(it) }.getOrNull() })
+                node.bootstrap(bootstrap)
             }
             val tableSize = node.table.size
             val result = node.getPeers(hash)
@@ -459,16 +511,16 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
                 )
                 return
             }
-            if (joined == null) out.println("warning: bootstrap timed out")
-            out.println("routing table: $tableSize nodes")
-            out.println("closest answering nodes: ${result.closest.size}")
-            out.println("peers found: ${result.peers.size}")
-            for (peer in result.peers) out.println("  ${formatAddress(peer)}")
+            if (joined == null) say("warning: bootstrap timed out")
+            say("routing table: $tableSize nodes")
+            say("closest answering nodes: ${result.closest.size}")
+            say("peers found: ${result.peers.size}")
+            for (peer in result.peers) say("  ${formatAddress(peer)}")
         }
     }
 
     private fun fail(json: Boolean, message: String?) {
-        if (json) emit(linkedMapOf("error" to message)) else err.println("error: $message")
+        if (json) emit(linkedMapOf("error" to message)) else err.println(printable("error: $message"))
     }
 
     /** Runs one command and returns the exit code: 0 for success, 1 for failure, 2 for bad usage. */
@@ -495,7 +547,7 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
                     "download" -> download(options).let { 0 }
                     "lookup" -> lookup(options).let { 0 }
                     else -> {
-                        if (options.json) emit(linkedMapOf("version" to RHIZOME_VERSION)) else out.println("rhizome $RHIZOME_VERSION")
+                        if (options.json) emit(linkedMapOf("version" to RHIZOME_VERSION)) else say("rhizome $RHIZOME_VERSION")
                         0
                     }
                 }
@@ -507,7 +559,7 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
             fail(json, e.message)
             2
         } catch (e: java.io.IOException) {
-            fail(json, e.message ?: e.toString())
+            fail(json, describe(e))
             1
         }
     }

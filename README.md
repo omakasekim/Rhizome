@@ -24,7 +24,7 @@ rhizome verify photos.torrent --dir seed --json
 | Feature | Specification |
 | --- | --- |
 | Torrent files, peer wire protocol, HTTP trackers | BEP 3 |
-| Compact peer lists | BEP 23 |
+| Compact peer lists, IPv4 and IPv6 | BEP 23, BEP 7 |
 | UDP trackers (announce and scrape) | BEP 15 |
 | HTTP/HTTPS tracker scrape | BEP 48 |
 | DHT node: `ping`, `find_node`, `get_peers`, `announce_peer` | BEP 5 |
@@ -46,6 +46,11 @@ rhizome verify photos.torrent --dir seed --json
   two queries in a row is removed, or one if it has been quiet for 15 minutes and a replacement is waiting,
   and the freshest replacement takes its place. Buckets nobody touched for 15 minutes are refreshed with a
   lookup for a random id in their range.
+- **Magnet links.** The link's trackers and `x.pe` peers are used from the start, next to the DHT. Three
+  peers are asked for the metadata, and more every ten seconds until one delivers. Each fills its own copy,
+  so a peer that lies about the size or falls silent holds up nobody else.
+- **Failures end a download.** A full disk, a folder that cannot be written or metadata that cannot be used
+  stops the torrent with an error and exit code 1, and never counts as progress.
 - **Peer exchange.** Once a minute each peer hears which peers joined and left the swarm since the last
   message. A peer that dialed us is only shared if it told us its listening port.
 
@@ -56,13 +61,16 @@ rhizome verify photos.torrent --dir seed --json
 | A torrent names `../../.ssh/authorized_keys` | Names that could leave the download folder (`..`, `.`, empty, or containing `/` or `\`) are refused. |
 | A torrent names `A.txt` and `a.txt`, or `café` spelled in NFC and in NFD | On a case-insensitive disk (APFS, NTFS) these are one file and one would overwrite the other. The later entry is stored as `a (1).txt` instead, with a warning; pieces still map onto exactly the same bytes. A file and a folder that clash the same way are handled alike. |
 | A torrent names `CON`, `nul.txt`, `trailing.` or `what?.txt` | Names Windows cannot store are written under a safe name (`CON_`, `nul_.txt`, `trailing_`, `what_.txt`) on every platform, so the layout is the same everywhere. `rhizome info` shows each stored name. |
+| A name contains terminal escape sequences, a line break or a bidirectional override | Text output shows `U+FFFD` instead. `--json` output escapes them. |
 | A folder in the download directory is a symbolic link | Writes refuse to follow links. |
-| A torrent's tracker URL points at `http://169.254.169.254/` or a router's admin page | Private, loopback and link-local addresses are refused unless `--allow-private` is set, and redirects are never followed. |
+| A torrent's tracker URL points at `http://169.254.169.254/` or a router's admin page | Private, loopback and link-local addresses, also inside NAT64 and 6to4 ones, are refused unless `--allow-private` is set, and redirects are never followed. |
 | A tracker's DNS answers with a public address for the check and `127.0.0.1` for the connection (DNS rebinding) | The host is resolved once, every address it returns is checked, and the HTTP, HTTPS or UDP request goes to exactly that checked address. The `Host` header, TLS server name and certificate check still use the name from the URL. |
 | A peer sends corrupt data | Pieces stay in memory until their SHA-1 matches, so bad data never reaches the disk. Peers responsible for three bad pieces are dropped. |
 | A peer pushes data nobody asked for | Only blocks that were actually requested from that peer are accepted. |
 | A forged length asks for a huge allocation | Message, metadata and tracker response sizes are all capped before anything is allocated. |
 | A peer sends fake metadata for a magnet link | Metadata has to match the info hash before anything is parsed or written. |
+| A peer claims a piece index in the billions before a magnet's metadata is known | The index is checked against the most pieces any torrent can have, and the connection is closed. |
+| Strangers open connections and say nothing | Each has five seconds for its whole handshake, 256 may wait at once, and they do not take threads from running transfers. |
 | A peer requests a block outside a piece, or data while choked | The request is refused, and an out-of-range one closes the connection. |
 | A forged DHT reply | A reply has to come from the address that was asked and carry its transaction id. |
 | Fake nodes try to flood the routing table | A node joins the table only after answering a ping, and a full bucket keeps its live contacts. |
@@ -89,8 +97,10 @@ magnet:       magnet:?xt=urn:btih:e3846f7e1a3ab3fdd4a23048ee61d21281ab451b
 Options: `--piece-length N` (bytes, or with a `K` or `M` suffix, a power of two from 16 KiB to 64 MiB),
 `--tracker URL` (repeatable) and `--private`. Symbolic links and file names that are not valid on every platform are refused.
 
-`verify` hashes the data on disk and writes nothing. It exits with 0 when every piece checks out and 1
-otherwise.
+`create` refuses an `--out` that would overwrite the data it reads.
+
+`verify` hashes the data on disk and writes nothing. It exits with 0 when every piece checks out and every
+file has exactly the right length, and 1 otherwise.
 
 ```text
 $ rhizome verify photos.torrent --dir seed
@@ -109,7 +119,7 @@ $ rhizome download photos.torrent --out dl --peer 127.0.0.1:51515 --no-dht --exi
 {"event":"progress","info_hash":"e3846f7e1a3ab3fdd4a23048ee61d21281ab451b","name":"photos","state":"seeding","pieces_verified":26,"piece_count":26,"progress":1.0,"peers":1,"downloaded":420000,"uploaded":0,"hash_failures":0,"pex_peers_learned":0}
 {"event":"complete","info_hash":"e3846f7e1a3ab3fdd4a23048ee61d21281ab451b","name":"photos","state":"seeding","pieces_verified":26,"piece_count":26,"progress":1.0,"peers":1,"downloaded":420000,"uploaded":0,"hash_failures":0,"pex_peers_learned":0}
 $ rhizome verify photos.torrent --dir dl --json
-{"name":"photos","info_hash":"e3846f7e1a3ab3fdd4a23048ee61d21281ab451b","complete":true,"pieces_verified":26,"piece_count":26,"missing_pieces":[],"files":[{"path":["photos","a.jpg"],"length":300000,"complete":true},{"path":["photos","raw","b.raw"],"length":120000,"complete":true}]}
+{"name":"photos","info_hash":"e3846f7e1a3ab3fdd4a23048ee61d21281ab451b","complete":true,"pieces_verified":26,"piece_count":26,"missing_pieces":[],"files":[{"path":["photos","a.jpg"],"disk_path":["photos","a.jpg"],"length":300000,"complete":true},{"path":["photos","raw","b.raw"],"disk_path":["photos","raw","b.raw"],"length":120000,"complete":true}]}
 ```
 
 The seeder in that example was a second `rhizome download photos.torrent --out seed --port 51515 --no-dht`,
@@ -122,13 +132,19 @@ which verifies the existing files and then seeds them. Errors with `--json` come
 Published to GitHub Packages as `dev.omakasekim.rhizome:rhizome`.
 
 ```kotlin
-val client = RhizomeClient()
-val session = client.add(Metainfo.parse(File("a.torrent").readBytes()), Paths.get("downloads"))
-session.connect(InetSocketAddress("192.0.2.10", 6881))
-session.startDiscovery()
-session.awaitComplete()
-println(session.status().toMap())
+// Inside a coroutine: awaitComplete suspends.
+RhizomeClient().use { client ->
+    val session = client.add(Metainfo.parse(File("a.torrent").readBytes()), Paths.get("downloads"))
+    session.connect(InetSocketAddress("192.0.2.10", 6881))
+    session.startDiscovery()
+    session.awaitComplete()
+    println(session.status().toMap())
+}
 ```
+
+`awaitComplete` throws if the torrent cannot go on, for example with an `IOException` when the disk is
+full, and `session.failure` keeps the reason. Closing a session ends everything it started, and the same
+torrent can then be added again.
 
 A long-running DHT node should call `node.startMaintenance()` to keep its routing table fresh.
 
@@ -147,7 +163,10 @@ A long-running DHT node should call `node.startMaintenance()` to keep its routin
 - Mutated torrents and random magnet links must fail only with `InvalidTorrent`, and random Bencode
   values must round-trip to the same bytes.
 - The Bencode decoder and the message parser take random and truncated input.
-- Security checks were deliberately removed, one at a time, to confirm that the tests notice. Of the
+- Failures are provoked: folders that cannot be written, peers that stall or lie halfway through the
+  metadata, a hundred silent connections, and a DHT that is joined late. Each must end in an error or a
+  finished download, never in waiting forever.
+- Security checks were deliberately removed, one at a time, to confirm that the tests notice (done for an earlier version, not repeated since). Of the
   28 removed, 27 made the suite fail. The last is the check for `..` in file names, which a second rule
   also covers.
 

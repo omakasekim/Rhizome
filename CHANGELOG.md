@@ -3,6 +3,50 @@
 Versions follow this rule: a bug or security fix increments `0.0.X`, and new functionality
 or new platform support increments `0.X.0`.
 
+## Unreleased
+
+### Security
+
+- Before a magnet link's metadata was known, a `have` message with a huge piece index made the client
+  set aside up to 256 MiB per connection. Indexes past any possible torrent now close the connection.
+- 64 connections that said nothing used up every thread for blocking calls and stopped all transfers.
+  Socket calls no longer share that small pool, the handshake has one overall time limit, and at most
+  256 connections may be waiting to send theirs.
+- One peer could keep a magnet link from ever loading by lying about the metadata size or by stopping
+  halfway. Each peer now fills its own copy.
+- Names and tracker messages with terminal escape sequences, line breaks or bidirectional overrides
+  were printed as they were. Text output now replaces those characters.
+- `AddressPolicy` looks at the IPv4 address inside NAT64 and 6to4 addresses.
+
+### Fixed
+
+- Disk errors were swallowed. A folder that could not be written left the download waiting forever, and
+  a piece that failed to write could still count towards "every piece is verified and on disk". The
+  torrent now fails: `awaitComplete` and `awaitMetadata` throw, the state is `failed`, the command
+  exits with 1. The same goes for metadata that matches its hash but cannot be used.
+- A magnet link did not contact its own trackers until it had the metadata, which it needed peers for,
+  and ignored the peers it names (`x.pe`). Both are now used from the start.
+- The first DHT lookup ran before the node had joined the network, found nothing, and was repeated only
+  after five minutes. It is now repeated after two seconds, then at growing intervals, and joining is
+  repeated until it works.
+- Trackers were told that a magnet link without metadata had nothing left to download, which makes it a
+  seeder. They are now also told at once when a download completes, and `started` is sent again if
+  the first announce failed.
+- `TorrentSession.close()` left its coroutines running, its waiters waiting, and the torrent could not be
+  added again.
+- `verify` called a file complete that had extra bytes at its end, and a download over a longer file
+  left them there.
+- Files that may only be read can be seeded, and torrents with more files than the process may open work.
+- A tracker's percent-encoded URL (`passkey=x%2Fy`) was encoded a second time for scraping.
+- IPv6 peers from a UDP tracker were read as three wrong IPv4 ones each, and IPv6 DHT contacts were
+  passed on as wrong IPv4 ones. HTTP trackers' `peers6` list is now read.
+- An absurd chunk size from a tracker ended its announces for good. A passing network error ended the
+  DHT node, and one while accepting connections ended listening.
+- Another address claiming a known DHT id kept a dead contact in the routing table.
+- `create --out` could overwrite the file or folder the torrent was made from.
+- `--peer` with an unknown host, a malformed `--bootstrap` and a size that overflows (`17592186044417M`)
+  are reported instead of ignored.
+
 ## [0.4.0] - 2026-12-22
 
 ### Security

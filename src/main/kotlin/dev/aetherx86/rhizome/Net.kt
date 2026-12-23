@@ -146,7 +146,7 @@ internal object TrackerHttp {
                             readHeaders(input)
                             break
                         }
-                        if (out.size() + size > maxBytes) return Response(status, ByteArray(0), true)
+                        if (size > maxBytes - out.size()) return Response(status, ByteArray(0), true)
                         copy(input, out, size)
                         readLine(input)
                     }

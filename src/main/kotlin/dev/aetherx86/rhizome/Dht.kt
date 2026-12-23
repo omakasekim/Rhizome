@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
@@ -40,7 +41,6 @@ object Xor {
      */
     fun bucketIndex(own: ByteArray, other: ByteArray): Int = 159 - commonPrefix(own, other)
 
-    /** Orders ids by distance to [target], comparing the XOR as a big-endian number. */
     /**
      * A random id whose bucket relative to [own] is [index]: the XOR distance has its highest set
      * bit at position [index], counted from the least significant bit, and random bits below it.
@@ -56,6 +56,7 @@ object Xor {
         return ByteArray(20) { (own[it].toInt() xor distance[it].toInt()).toByte() }
     }
 
+    /** Orders ids by distance to [target], comparing the XOR as a big-endian number. */
     fun compareDistance(target: ByteArray, a: ByteArray, b: ByteArray): Int {
         for (i in 0 until 20) {
             val da = (a[i].toInt() xor target[i].toInt()) and 0xFF
@@ -99,7 +100,7 @@ class RoutingTable(
         /** The bucket is full of live contacts, so it waits in the replacement cache. */
         CACHED,
 
-        /** The id is our own, which never goes in the table. */
+        /** The id is our own, or belongs to a contact at another address. Neither goes in the table. */
         IGNORED,
     }
 
@@ -127,6 +128,9 @@ class RoutingTable(
         val bucket = buckets[index]
         val existing = bucket.firstOrNull { it.id.contentEquals(id) }
         if (existing != null) {
+            // Anybody can claim an id. That says nothing about the contact we know under it, which
+            // stays until it stops answering at its own address.
+            if (existing.address != address) return Insert.IGNORED
             existing.lastSeen = now
             existing.failures = 0
             lastChanged[index] = now
@@ -301,7 +305,9 @@ class DhtNode(
             try {
                 socket.receive(packet)
             } catch (_: java.io.IOException) {
-                return
+                // Closed, or a passing network error, which must not stop the node for good.
+                if (!socket.isClosed) Thread.sleep(50)
+                continue
             }
             val from = packet.socketAddress as InetSocketAddress
             val data = buffer.copyOf(packet.length)
@@ -398,7 +404,7 @@ class DhtNode(
                 body["token"] = tokenFor(from.address)
                 val peers = storedPeers(hash)
                 if (peers.isNotEmpty()) {
-                    body["values"] = peers.take(MAX_VALUES).map(::encodePeer)
+                    body["values"] = peers.filter { it.address is Inet4Address }.take(MAX_VALUES).map(::encodePeer)
                 }
                 body["nodes"] = encodeNodes(table.closest(hash, K))
                 reply(tx, from, body)
@@ -497,6 +503,8 @@ class DhtNode(
     private fun encodeNodes(nodes: List<Contact>): ByteArray {
         val out = ByteBuffer.allocate(nodes.size * 26)
         for (node in nodes) {
+            // Compact node info only has room for IPv4.
+            if (node.address.address !is Inet4Address) continue
             out.put(node.id)
             out.put(node.address.address.address.copyOf(4))
             out.putShort(node.address.port.toShort())

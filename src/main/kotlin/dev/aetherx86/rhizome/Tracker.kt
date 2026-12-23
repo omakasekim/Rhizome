@@ -5,7 +5,7 @@ import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
@@ -54,8 +54,18 @@ object AddressPolicy {
             // Carrier-grade NAT, benchmarking and reserved ranges, which Java does not classify.
             if (a == 0 || a >= 240 || (a == 100 && b in 64..127) || (a == 198 && b in 18..19)) return false
         } else {
-            // Unique local IPv6 addresses (fc00::/7), and IPv4 mapped into IPv6 is checked above.
+            // Unique local IPv6 addresses (fc00::/7). Java turns IPv4 mapped into IPv6 into IPv4.
             if ((bytes[0].toInt() and 0xFE) == 0xFC) return false
+            // Addresses that a NAT64 or 6to4 gateway forwards to the IPv4 address inside them.
+            val head = java.nio.ByteBuffer.wrap(bytes)
+            val embedded = when {
+                head.getInt(0) == 0x0064FF9B && head.getInt(4) == 0 && head.getInt(8) == 0 -> 12
+                head.getShort(0) == 0x2002.toShort() -> 2
+                // NAT64 for local use (64:ff9b:1::/48), and the obsolete ::a.b.c.d.
+                head.getInt(0) == 0x0064FF9B || (head.getLong(0) == 0L && head.getInt(8) == 0) -> return false
+                else -> -1
+            }
+            if (embedded >= 0) return isPublic(InetAddress.getByAddress(bytes.copyOfRange(embedded, embedded + 4)))
         }
         return true
     }
@@ -137,7 +147,7 @@ object TrackerClient {
             request.event?.let { append("&event=").append(URLEncoder.encode(it, Charsets.UTF_8)) }
         }
         val separator = if (uri.rawQuery == null) "?" else "&"
-        val target = URI.create(uri.toString() + separator + query)
+        val target = URI.create(uri.toASCIIString().substringBefore('#') + separator + query)
         val response = try {
             TrackerHttp.get(target, address, net, MAX_RESPONSE_BYTES)
         } catch (e: IOException) {
@@ -168,7 +178,8 @@ object TrackerClient {
             }
             else -> emptyList()
         }
-        return TrackerResponse(interval, peers)
+        val ipv6 = dict.bytes("peers6")?.let { parseCompactPeers(it, 16) }.orEmpty()
+        return TrackerResponse(interval, peers + ipv6)
     }
 
     private fun parseIpLiteral(text: String): InetAddress? {
@@ -183,14 +194,17 @@ object TrackerClient {
         return InetAddress.getByAddress(bytes)
     }
 
-    /** Each peer is four bytes of IPv4 address and two of port. */
-    fun parseCompactPeers(bytes: ByteArray): List<InetSocketAddress> {
-        if (bytes.size % 6 != 0) throw TrackerError("a compact peer list has an invalid length")
-        val out = ArrayList<InetSocketAddress>(bytes.size / 6)
-        for (at in bytes.indices step 6) {
-            val port = ((bytes[at + 4].toInt() and 0xFF) shl 8) or (bytes[at + 5].toInt() and 0xFF)
+    /** Each peer is its address, 4 bytes for IPv4 (BEP 23) or 16 for IPv6 (BEP 7), and two of port. */
+    fun parseCompactPeers(bytes: ByteArray, addressSize: Int = 4): List<InetSocketAddress> {
+        require(addressSize == 4 || addressSize == 16) { "an address has 4 or 16 bytes, not $addressSize" }
+        val entry = addressSize + 2
+        if (bytes.size % entry != 0) throw TrackerError("a compact peer list has an invalid length")
+        val out = ArrayList<InetSocketAddress>(bytes.size / entry)
+        for (at in bytes.indices step entry) {
+            val end = at + addressSize
+            val port = ((bytes[end].toInt() and 0xFF) shl 8) or (bytes[end + 1].toInt() and 0xFF)
             if (port == 0) continue
-            out.add(InetSocketAddress(Inet4Address.getByAddress(bytes.copyOfRange(at, at + 4)), port))
+            out.add(InetSocketAddress(InetAddress.getByAddress(bytes.copyOfRange(at, end)), port))
         }
         return out
     }
@@ -278,7 +292,9 @@ object TrackerClient {
             reply.getInt()
             val compact = ByteArray(reply.remaining())
             reply.get(compact)
-            return TrackerResponse(interval, parseCompactPeers(compact))
+            // A tracker reached over IPv6 lists IPv6 peers (BEP 15).
+            val addressSize = if (target.address is Inet6Address) 16 else 4
+            return TrackerResponse(interval, parseCompactPeers(compact, addressSize))
         }
     }
 
@@ -299,7 +315,14 @@ object TrackerClient {
         val tail = path.substring(slash + 1)
         if (!tail.startsWith("announce")) return null
         val replacedPath = path.substring(0, slash + 1) + "scrape" + tail.removePrefix("announce")
-        return URI(uri.scheme, uri.rawAuthority, replacedPath, uri.rawQuery, uri.rawFragment)
+        // Put together as text, because the URI constructor would encode every '%' a second time.
+        val query = uri.rawQuery?.let { "?$it" }.orEmpty()
+        val authority = uri.rawAuthority ?: return null
+        return try {
+            URI("${uri.scheme}://$authority$replacedPath$query")
+        } catch (_: java.net.URISyntaxException) {
+            null
+        }
     }
 
     /**
@@ -348,7 +371,7 @@ object TrackerClient {
     private fun scrapeHttp(scrapeUri: URI, address: InetAddress, net: TrackerNet, infoHashes: List<ByteArray>): Map<String, TrackerScrape> {
         val query = infoHashes.joinToString("&") { "info_hash=${encodeBytes(it)}" }
         val separator = if (scrapeUri.rawQuery == null) "?" else "&"
-        val target = URI.create(scrapeUri.toString() + separator + query)
+        val target = URI.create(scrapeUri.toASCIIString().substringBefore('#') + separator + query)
         val response = try {
             TrackerHttp.get(target, address, net, MAX_RESPONSE_BYTES)
         } catch (e: IOException) {
