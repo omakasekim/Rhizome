@@ -685,11 +685,13 @@ internal class EvilPeer(
     private val infoHash: ByteArray,
     private val pieces: Int = 0,
     private val unchoke: Boolean = true,
+    private val peerId: ByteArray = ByteArray(20) { 66 },
     private val greet: ((PeerMessage) -> Unit) -> Unit = {},
     private val onMessage: (PeerMessage, (PeerMessage) -> Unit) -> Unit,
 ) : AutoCloseable {
     private val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
     private val scope = CoroutineScope(Dispatchers.IO)
+    private val sockets = java.util.concurrent.ConcurrentLinkedQueue<Socket>()
 
     @Volatile
     var disconnected = false
@@ -704,6 +706,7 @@ internal class EvilPeer(
                 } catch (_: java.io.IOException) {
                     return@launch
                 }
+                sockets.add(socket)
                 scope.launch { serve(socket) }
             }
         }
@@ -720,7 +723,7 @@ internal class EvilPeer(
             try {
                 val theirs = Handshake.read(input)
                 assertNotNull(theirs)
-                output.write(Handshake(infoHash, ByteArray(20) { 66 }, true, false).encode())
+                output.write(Handshake(infoHash, peerId, true, false).encode())
                 output.flush()
                 if (pieces > 0) {
                     val all = java.util.BitSet(pieces).apply { set(0, pieces) }
@@ -737,8 +740,14 @@ internal class EvilPeer(
         }
     }
 
+    /** Ends every connection, without a word. */
+    fun hangUp() {
+        for (socket in sockets) socket.close()
+    }
+
     override fun close() {
         server.close()
+        hangUp()
         scope.cancel()
     }
 }

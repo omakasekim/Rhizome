@@ -38,8 +38,17 @@ fun hexToBytes(text: String): ByteArray? {
  * [path] is the name the torrent gives. [diskPath] is where it is stored, which differs only when
  * the name cannot be written as is on every platform, or would land on the same file as an
  * earlier entry on a case-insensitive or normalization-insensitive filesystem. See [DiskNames].
+ *
+ * A file with [isPadding] set only fills up a piece, so that the next file starts at a new one (BEP 47). It is all
+ * zeros, and is never read from or written to disk.
  */
-class TorrentFile(val path: List<String>, val length: Long, val offset: Long, val diskPath: List<String> = path) {
+class TorrentFile(
+    val path: List<String>,
+    val length: Long,
+    val offset: Long,
+    val diskPath: List<String> = path,
+    val isPadding: Boolean = false,
+) {
     val isRenamed: Boolean get() = diskPath != path
 }
 
@@ -171,7 +180,9 @@ class Metainfo private constructor(
                 files.add(TorrentFile(listOf(name), single, 0))
                 total = single
             } else {
+                // Compared as bytes. A name that is not UTF-8 loses what made it different once it is read as text.
                 val seen = HashSet<List<String>>()
+                val folders = HashMap<List<String>, String>()
                 for (item in requireNotNull(multiple).items) {
                     val entry = item as? BDict ?: throw InvalidTorrent("a file entry must be a dictionary")
                     val length = entry.int("length") ?: throw InvalidTorrent("a file entry has no length")
@@ -183,8 +194,14 @@ class Metainfo private constructor(
                     for (part in parts) {
                         if (!DiskNames.isWritable(part)) throw InvalidTorrent("unsafe file path: ${parts.joinToString("/")}")
                     }
-                    if (!seen.add(parts)) throw InvalidTorrent("duplicate file: ${parts.joinToString("/")}")
-                    files.add(TorrentFile(listOf(name) + parts, length, total))
+                    val isPadding = entry.text("attr").orEmpty().contains('p')
+                    // Padding files are never stored, and usually all have the same few names.
+                    if (!isPadding) {
+                        val rawParts = entry.list("path")!!.items.map { String((it as BBytes).bytes, Charsets.ISO_8859_1) }
+                        if (!seen.add(rawParts)) throw InvalidTorrent("duplicate file: ${parts.joinToString("/")}")
+                        for (depth in 1 until rawParts.size) folders.putIfAbsent(rawParts.subList(0, depth), parts.joinToString("/"))
+                    }
+                    files.add(TorrentFile(listOf(name) + parts, length, total, isPadding = isPadding))
                     total = try {
                         Math.addExact(total, length)
                     } catch (_: ArithmeticException) {
@@ -193,19 +210,17 @@ class Metainfo private constructor(
                 }
                 if (files.isEmpty()) throw InvalidTorrent("the torrent lists no files")
                 // A file and a folder cannot share one name, and on disk one would clobber the other.
-                for (file in files) {
-                    for (depth in 2 until file.path.size) {
-                        if (file.path.subList(1, depth) in seen) {
-                            throw InvalidTorrent("a file is also used as a folder: ${file.path.joinToString("/")}")
-                        }
-                    }
+                for ((folder, file) in folders) {
+                    if (folder in seen) throw InvalidTorrent("a file is also used as a folder: $name/$file")
                 }
+                if (files.all { it.isPadding }) throw InvalidTorrent("the torrent holds nothing but padding")
             }
             if (total <= 0) throw InvalidTorrent("the torrent holds no data")
-            val placed = DiskNames.assign(name, if (single != null) null else files.map { it.path.drop(1) })
-            for (i in files.indices) {
+            val stored = files.indices.filter { !files[it].isPadding }
+            val placed = DiskNames.assign(name, if (single != null) null else stored.map { files[it].path.drop(1) })
+            for ((i, diskPath) in stored.zip(placed)) {
                 val file = files[i]
-                files[i] = TorrentFile(file.path, file.length, file.offset, placed[i])
+                files[i] = TorrentFile(file.path, file.length, file.offset, diskPath)
             }
 
             val pieces = hashes.size / 20

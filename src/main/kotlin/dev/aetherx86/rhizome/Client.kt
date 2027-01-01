@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
@@ -50,11 +51,22 @@ class ClientConfig(
         require(maxDownloadBytesPerSec >= 0) { "maxDownloadBytesPerSec must be non-negative" }
         require(maxUploadBytesPerSec >= 0) { "maxUploadBytesPerSec must be non-negative" }
     }
+
+    /** How long a peer may leave every block it was asked for undelivered before others are asked for them too. */
+    internal var requestTimeoutMillis: Long = 60_000
 }
 
 /** Sliding window of outstanding requests per peer. One at a time would cap speed by latency. */
 private const val MAX_IN_FLIGHT = 16
+
+/** Requests one peer may have waiting to be served. More are dropped. */
 private const val MAX_PENDING_UPLOADS = 512
+
+/** Blocks read from disk for one peer and not yet written to its socket, which bounds the memory it can take up. */
+private const val MAX_QUEUED_BLOCKS = 16
+
+/** The same for pieces of the metadata, which are smaller. */
+private const val MAX_QUEUED_METADATA = 64
 private const val MAX_STRIKES = 3
 private const val METADATA_PIECE_SIZE = 16 * 1024
 private const val MAX_METADATA_SIZE = 32 shl 20
@@ -124,13 +136,16 @@ class SessionStatus(
     ).also { if (error != null) it["error"] = error }
 }
 
+/** What trackers and peers see as the client and its version, such as `-RZ0420-` for 0.4.2. */
+private val CLIENT_ID = "-RZ" + RHIZOME_VERSION.filter { it.isDigit() }.padEnd(4, '0').take(4) + "-"
+
 /** A running BitTorrent client, listening for peers on one port. */
 class RhizomeClient(val config: ClientConfig = ClientConfig(), val dht: DhtNode? = null) : AutoCloseable {
     internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(MAX_BLOCKED_CALLS))
     private val server = ServerSocket(config.port)
     private val sessions = ConcurrentHashMap<String, TorrentSession>()
     private val pendingInbound = AtomicInteger()
-    val peerId: ByteArray = "-RZ0400-".toByteArray() + ByteArray(12).also { SecureRandom().nextBytes(it) }
+    val peerId: ByteArray = CLIENT_ID.toByteArray() + ByteArray(12).also { SecureRandom().nextBytes(it) }
     val port: Int get() = server.localPort
     internal val downloadLimiter: RateLimiter? =
         config.maxDownloadBytesPerSec.takeIf { it > 0L }?.let { RateLimiter(it) }
@@ -241,7 +256,7 @@ internal class PeerConnection(
     val pexAdvertised = HashSet<InetSocketAddress>()
     var lastPexReceived = 0L
 
-    val outgoing = Channel<ByteArray>(1024)
+    val outgoing = Channel<Outgoing>(1024)
     var amChoking = true
     var amInterested = false
     var peerChoking = true
@@ -250,7 +265,36 @@ internal class PeerConnection(
     var receivedBitfield = false
     var pendingBitfield: ByteArray? = null
     val inFlight = HashSet<PiecePicker.Block>()
-    val pendingUploads = AtomicInteger()
+
+    /** When the peer last delivered a block, or was first asked for one after having none to deliver. */
+    @Volatile
+    var lastProgress = 0L
+
+    /** Our own speed limit is holding up this peer's blocks, so their absence says nothing about the peer. */
+    @Volatile
+    var throttled = false
+
+    /**
+     * The peer left its requests unanswered for too long at [snubbedAt]. What is in [inFlight] has been given back
+     * to the picker then, and is only kept to recognize a block that arrives after all.
+     */
+    var snubbed = false
+    var snubbedAt = 0L
+
+    /** The peer was snubbed and has not delivered since, so it is asked for one block at a time. */
+    var onProbation = false
+
+    val uploads = UploadQueue()
+
+    /** One entry for each block that waits in [outgoing] or is being written. */
+    private val queuedBlocks = Channel<Unit>(MAX_QUEUED_BLOCKS)
+
+    /** Pieces of the metadata that wait in [outgoing] or are being written. */
+    private val queuedMetadata = AtomicInteger()
+
+    /** When the write that is under way began, or 0. */
+    @Volatile
+    var writingSince = 0L
     var strikes = 0
     var peerUtMetadataId = 0
 
@@ -262,16 +306,92 @@ internal class PeerConnection(
     var unchokedAt = 0L
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    fun Channel<ByteArray>.tryPeek(): Boolean = !isEmpty
+    fun Channel<Outgoing>.tryPeek(): Boolean = !isEmpty
 
     fun send(message: PeerMessage) {
         // Control traffic never waits. A peer too slow to drain this much is dropped.
-        if (outgoing.trySend(PeerMessage.encode(message)).isFailure) close()
+        if (outgoing.trySend(Outgoing(PeerMessage.encode(message))).isFailure) close()
+    }
+
+    /** Waits until fewer than [MAX_QUEUED_BLOCKS] blocks are on their way out, then adds one. */
+    suspend fun sendBlock(message: PeerMessage.Piece) {
+        queuedBlocks.send(Unit)
+        outgoing.send(Outgoing(PeerMessage.encode(message), Outgoing.Kind.BLOCK))
+    }
+
+    /** Sends a piece of the metadata. Returns false, and sends nothing, if the peer has enough of them to take. */
+    fun sendMetadata(message: PeerMessage.Extended): Boolean {
+        if (queuedMetadata.get() >= MAX_QUEUED_METADATA) return false
+        queuedMetadata.incrementAndGet()
+        if (outgoing.trySend(Outgoing(PeerMessage.encode(message), Outgoing.Kind.METADATA)).isFailure) close()
+        return true
+    }
+
+    /** Called by the writer for each message it is done with. */
+    fun written(message: Outgoing) {
+        when (message.kind) {
+            Outgoing.Kind.CONTROL -> {}
+            Outgoing.Kind.BLOCK -> queuedBlocks.tryReceive()
+            Outgoing.Kind.METADATA -> queuedMetadata.decrementAndGet()
+        }
     }
 
     fun close() {
         outgoing.close()
+        queuedBlocks.close()
+        uploads.close()
         runCatching { socket.close() }
+    }
+}
+
+/** An encoded message for a peer. What it holds is counted, since only the small ones may pile up. */
+internal class Outgoing(val bytes: ByteArray, val kind: Kind = Kind.CONTROL) {
+    enum class Kind { CONTROL, BLOCK, METADATA }
+}
+
+/**
+ * The blocks a peer has asked for and not yet been sent, oldest first. Serving them is not the reading side's job:
+ * two peers that each wait for the other to read before they read themselves would wait forever.
+ */
+internal class UploadQueue {
+    private val waiting = LinkedHashSet<PeerMessage.Request>()
+    private val changed = Channel<Unit>(Channel.CONFLATED)
+
+    /** Returns false, and drops the request, if too many are waiting already. */
+    fun add(request: PeerMessage.Request): Boolean {
+        synchronized(waiting) {
+            if (waiting.size >= MAX_PENDING_UPLOADS) return false
+            waiting.add(request)
+        }
+        changed.trySend(Unit)
+        return true
+    }
+
+    fun remove(request: PeerMessage.Request) {
+        synchronized(waiting) { waiting.remove(request) }
+    }
+
+    fun clear() {
+        synchronized(waiting) { waiting.clear() }
+    }
+
+    /** The next request, or null once the queue is closed. */
+    suspend fun next(): PeerMessage.Request? {
+        while (true) {
+            synchronized(waiting) {
+                val first = waiting.firstOrNull()
+                if (first != null) {
+                    waiting.remove(first)
+                    return first
+                }
+            }
+            if (changed.receiveCatching().isClosed) return null
+        }
+    }
+
+    fun close() {
+        clear()
+        changed.close()
     }
 }
 
@@ -393,6 +513,7 @@ class TorrentSession internal constructor(
             rotateChokes()
         }
         scope.launch { pexLoop() }
+        scope.launch { watchPeers() }
         if (meta == null) {
             for (peer in extraPeers.distinct().take(MAX_PEX_PEERS)) scope.launch { connectNamed(peer) }
             scope.launch {
@@ -527,15 +648,18 @@ class TorrentSession internal constructor(
             try {
                 if (!weInitiated) output.write(ownHandshake().encode())
                 while (true) {
-                    val bytes = peer.outgoing.receiveCatching().getOrNull() ?: break
-                    output.write(bytes)
+                    val message = peer.outgoing.receiveCatching().getOrNull() ?: break
+                    peer.writingSince = System.nanoTime()
+                    output.write(message.bytes)
                     // Coalesces writes, flushing only once nothing else is waiting to go out.
                     if (!peer.run { outgoing.tryPeek() }) output.flush()
+                    peer.writingSince = 0L
+                    peer.written(message)
                 }
             } catch (_: java.io.IOException) {
                 // The read side notices the broken socket and cleans up.
             } finally {
-                runCatching { socket.close() }
+                peer.close()
             }
         }
 
@@ -562,6 +686,7 @@ class TorrentSession internal constructor(
             return
         }
 
+        val uploader = scope.launch { serveUploads(peer) }
         try {
             lock.withLock {
                 if (peer.supportsExtensions) sendExtensionHandshake(peer)
@@ -585,6 +710,7 @@ class TorrentSession internal constructor(
         } finally {
             // Closed first, because waiting for the lock throws once the session is cancelled.
             peer.close()
+            uploader.cancel()
             lock.withLock {
                 disconnect(peer)
                 if (meta == null) requestMetadata()
@@ -605,13 +731,60 @@ class TorrentSession internal constructor(
 
     private fun disconnect(peer: PeerConnection) {
         if (!peers.remove(peer)) return
-        val currentPicker = picker
-        if (currentPicker != null) {
-            for (block in peer.inFlight) currentPicker.release(block)
-            currentPicker.removeAvailability(peer.has)
-        }
-        peer.inFlight.clear()
+        picker?.removeAvailability(peer.has)
+        takeBackRequests(peer)
         peer.metadata = null
+    }
+
+    /**
+     * Forgets what [peer] was asked for, and asks the others for it. They may have nothing else to do and so never
+     * send anything that would have them asked. Must be called with the lock held.
+     */
+    private fun takeBackRequests(peer: PeerConnection) {
+        val currentPicker = picker
+        if (currentPicker != null && !peer.snubbed) for (block in peer.inFlight) currentPicker.release(block)
+        peer.inFlight.clear()
+        if (!closed) fillAll()
+    }
+
+    /** Peers that deliver choose first, so that one that does not cannot get hold of the same blocks again. */
+    private fun fillAll() {
+        for (other in peers) if (!other.onProbation) fill(other)
+        for (other in peers) if (other.onProbation) fill(other)
+    }
+
+    /**
+     * Looks after peers that stay connected without doing their part. One that leaves its requests unanswered no
+     * longer keeps the others from being asked, and one that takes nothing it is sent is disconnected.
+     */
+    private suspend fun watchPeers() {
+        val timeout = client.config.requestTimeoutMillis
+        val limit = timeout * 1_000_000
+        while (true) {
+            delay((timeout / 4).coerceIn(50, 5_000))
+            lock.withLock {
+                val now = System.nanoTime()
+                var changed = false
+                for (peer in peers) {
+                    val writing = peer.writingSince
+                    if (writing != 0L && now - writing > client.config.idleTimeoutMillis * 1_000_000L) peer.close()
+                    if (peer.snubbed) {
+                        if (now - peer.snubbedAt <= limit) continue
+                        // Another chance. It may have lost the old requests, so they no longer count.
+                        peer.inFlight.clear()
+                        peer.snubbed = false
+                        peer.onProbation = true
+                        changed = true
+                    } else if (peer.inFlight.isNotEmpty() && !peer.throttled && now - peer.lastProgress > limit) {
+                        picker?.let { current -> for (block in peer.inFlight) current.release(block) }
+                        peer.snubbed = true
+                        peer.snubbedAt = now
+                        changed = true
+                    }
+                }
+                if (changed) fillAll()
+            }
+        }
     }
 
     private fun sendExtensionHandshake(peer: PeerConnection) {
@@ -622,6 +795,7 @@ class TorrentSession internal constructor(
         body["m"] = extensions
         body["p"] = client.port
         body["v"] = "Rhizome $RHIZOME_VERSION"
+        body["reqq"] = MAX_PENDING_UPLOADS
         meta?.let { body["metadata_size"] = it.rawInfo.size }
         peer.send(PeerMessage.Extended(0, Bencode.encode(body)))
     }
@@ -644,9 +818,7 @@ class TorrentSession internal constructor(
             PeerMessage.Choke -> lock.withLock {
                 peer.peerChoking = true
                 // A choke discards what was outstanding, so another peer can take those blocks.
-                val currentPicker = picker
-                if (currentPicker != null) for (block in peer.inFlight) currentPicker.release(block)
-                peer.inFlight.clear()
+                takeBackRequests(peer)
             }
             PeerMessage.Unchoke -> lock.withLock {
                 peer.peerChoking = false
@@ -659,8 +831,7 @@ class TorrentSession internal constructor(
             PeerMessage.NotInterested -> lock.withLock {
                 peer.peerInterested = false
                 if (!peer.amChoking) {
-                    peer.amChoking = true
-                    peer.send(PeerMessage.Choke)
+                    choke(peer)
                     unchokeWaiters()
                 }
             }
@@ -688,38 +859,41 @@ class TorrentSession internal constructor(
                     fill(peer)
                 }
             }
-            is PeerMessage.Request -> serveRequest(peer, message)
-            is PeerMessage.Cancel -> {}
+            is PeerMessage.Request -> acceptRequest(peer, message)
+            is PeerMessage.Cancel -> peer.uploads.remove(PeerMessage.Request(message.piece, message.begin, message.length))
             is PeerMessage.Piece -> receiveBlock(peer, message)
             is PeerMessage.Extended -> handleExtended(peer, message)
         }
     }
 
-    private suspend fun serveRequest(peer: PeerConnection, request: PeerMessage.Request) {
+    /** Puts a request in line, if it is one this client would serve. */
+    private suspend fun acceptRequest(peer: PeerConnection, request: PeerMessage.Request) {
         val current = meta ?: return
-        val currentStore = store ?: return
-        val allowed = lock.withLock {
-            !peer.amChoking && request.piece in 0 until current.pieceCount && servable[request.piece]
+        lock.withLock {
+            if (peer.amChoking || request.piece !in 0 until current.pieceCount || !servable[request.piece]) return
+            val size = current.pieceSize(request.piece)
+            if (request.begin < 0 || request.length !in 1..MAX_BLOCK_SIZE || request.begin.toLong() + request.length > size) {
+                throw ProtocolError("a peer requested a block outside the piece")
+            }
+            peer.uploads.add(request)
         }
-        if (!allowed) return
-        val size = current.pieceSize(request.piece)
-        if (request.begin < 0 || request.length !in 1..MAX_BLOCK_SIZE || request.begin.toLong() + request.length > size) {
-            throw ProtocolError("a peer requested a block outside the piece")
-        }
-        // A peer can only queue so much work on us, and anything beyond that is dropped.
-        if (peer.pendingUploads.incrementAndGet() > MAX_PENDING_UPLOADS) {
-            peer.pendingUploads.decrementAndGet()
-            return
-        }
+    }
+
+    /** Sends a peer what it asked for, one block after the other, for as long as it is connected. */
+    private suspend fun serveUploads(peer: PeerConnection) {
         try {
-            val block = currentStore.read(request.piece, request.begin, request.length) ?: return
-            client.uploadLimiter?.acquire(block.size)
-            val encoded = PeerMessage.encode(PeerMessage.Piece(request.piece, request.begin, block))
-            // Suspends when the peer reads slowly, which slows down what it gets to ask for.
-            peer.outgoing.send(encoded)
-            uploadedBytes.addAndGet(block.size.toLong())
-        } finally {
-            peer.pendingUploads.decrementAndGet()
+            while (true) {
+                val request = peer.uploads.next() ?: return
+                val block = store?.read(request.piece, request.begin, request.length) ?: continue
+                client.uploadLimiter?.acquire(block.size)
+                // Suspends while the peer reads slowly, so that only a few blocks are ever held for it.
+                peer.sendBlock(PeerMessage.Piece(request.piece, request.begin, block))
+                uploadedBytes.addAndGet(block.size.toLong())
+            }
+        } catch (_: java.io.IOException) {
+            peer.close()
+        } catch (_: ClosedSendChannelException) {
+            // The peer has gone.
         }
     }
 
@@ -732,6 +906,14 @@ class TorrentSession internal constructor(
             // a cancel, and blocks of the wrong size or position.
             if (!peer.inFlight.remove(block)) return
             accepted = true
+            peer.throttled = client.downloadLimiter != null
+            peer.lastProgress = System.nanoTime()
+            if (peer.snubbed) {
+                // It was only slow. What it still owes counts as asked for again.
+                for (owed in peer.inFlight) currentPicker.claim(owed)
+                peer.snubbed = false
+            }
+            peer.onProbation = false
             downloadedBytes.addAndGet(message.block.size.toLong())
 
             // Once a block has arrived, any peer racing for it in endgame can stop.
@@ -768,9 +950,13 @@ class TorrentSession internal constructor(
                     if (currentPicker.isComplete) finish()
                 }
             }
-            for (other in peers) fill(other)
+            fillAll()
         }
-        if (accepted) client.downloadLimiter?.acquire(message.block.size)
+        if (accepted) {
+            client.downloadLimiter?.acquire(message.block.size)
+            peer.lastProgress = System.nanoTime()
+            peer.throttled = false
+        }
     }
 
     /** Must be called with the lock held. */
@@ -786,12 +972,21 @@ class TorrentSession internal constructor(
     /** Tops up the request window for a peer. Must be called with the lock held. */
     private fun fill(peer: PeerConnection) {
         val currentPicker = picker ?: return
-        if (peer.peerChoking || !peer.amInterested) return
-        while (peer.inFlight.size < MAX_IN_FLIGHT) {
+        if (peer.peerChoking || !peer.amInterested || peer.snubbed) return
+        if (peer.inFlight.isEmpty()) peer.lastProgress = System.nanoTime()
+        val window = if (peer.onProbation) 1 else MAX_IN_FLIGHT
+        while (peer.inFlight.size < window) {
             val block = currentPicker.next(peer.has, peer.inFlight) ?: return
             peer.inFlight.add(block)
             peer.send(PeerMessage.Request(block.piece, block.begin, block.length))
         }
+    }
+
+    /** Tells a peer it gets no more, which also drops what it has asked for. Must be called with the lock held. */
+    private fun choke(peer: PeerConnection) {
+        peer.amChoking = true
+        peer.uploads.clear()
+        peer.send(PeerMessage.Choke)
     }
 
     private fun unchokedCount(): Int = peers.count { !it.amChoking }
@@ -818,8 +1013,7 @@ class TorrentSession internal constructor(
                 val waiting = peers.any { it.amChoking && it.peerInterested }
                 if (waiting && unchokedCount() >= client.config.maxUnchoked) {
                     peers.filter { !it.amChoking }.minByOrNull { it.unchokedAt }?.let { oldest ->
-                        oldest.amChoking = true
-                        oldest.send(PeerMessage.Choke)
+                        choke(oldest)
                     }
                     val next = peers.filter { it.amChoking && it.peerInterested }.randomOrNull()
                     next?.let { tryUnchoke(it) }
@@ -954,18 +1148,18 @@ class TorrentSession internal constructor(
         val raw = meta?.rawInfo
         val offset = piece * METADATA_PIECE_SIZE
         if (raw == null || piece < 0 || offset >= raw.size) {
-            peer.send(
-                PeerMessage.Extended(
-                    peer.peerUtMetadataId,
-                    Bencode.encode(mapOf("msg_type" to 2, "piece" to piece)),
-                ),
-            )
+            refuseMetadata(peer, piece)
             return
         }
         val from = offset.toInt()
         val data = raw.copyOfRange(from, minOf(from + METADATA_PIECE_SIZE, raw.size))
         val header = Bencode.encode(mapOf("msg_type" to 1, "piece" to piece, "total_size" to raw.size))
-        peer.send(PeerMessage.Extended(peer.peerUtMetadataId, header + data))
+        if (!peer.sendMetadata(PeerMessage.Extended(peer.peerUtMetadataId, header + data))) refuseMetadata(peer, piece)
+    }
+
+    private fun refuseMetadata(peer: PeerConnection, piece: Long) {
+        val reject = Bencode.encode(mapOf("msg_type" to 2, "piece" to piece))
+        peer.send(PeerMessage.Extended(peer.peerUtMetadataId, reject))
     }
 
     /** Private torrents (BEP 27) only get peers from their trackers, so they never use PEX. */

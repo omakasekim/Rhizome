@@ -174,6 +174,8 @@ internal fun parseSize(text: String): Int {
 
 /** Whether each file has the right length and every piece holding part of it is verified. */
 private fun fileCompletion(meta: Metainfo, verified: BitSet, root: Path): List<Boolean> = meta.files.map { file ->
+    // Padding is never stored, so there is nothing that could be missing.
+    if (file.isPadding) return@map true
     var path = root
     for (part in file.diskPath) path = path.resolve(part)
     if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.size(path) != file.length) return@map false
@@ -215,7 +217,8 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
                     "magnet" to meta.toMagnet(),
                     "trackers" to meta.trackers,
                     "files" to meta.files.map {
-                        linkedMapOf("path" to it.path, "disk_path" to it.diskPath, "length" to it.length, "offset" to it.offset)
+                        linkedMapOf<String, Any?>("path" to it.path, "disk_path" to it.diskPath, "length" to it.length, "offset" to it.offset)
+                            .also { entry -> if (it.isPadding) entry["padding"] = true }
                     },
                 ),
             )
@@ -228,6 +231,7 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
         say("magnet:       ${meta.toMagnet()}")
         for (url in meta.trackers) say("tracker:      $url")
         for (file in meta.files) {
+            if (file.isPadding) continue
             val stored = if (file.isRenamed) ", stored as ${file.diskPath.joinToString("/")}" else ""
             say("file:         ${file.path.joinToString("/")} (${file.length} bytes$stored)")
         }
@@ -392,13 +396,15 @@ class Cli(private val out: PrintStream = System.out, private val err: PrintStrea
                     "piece_count" to meta.pieceCount,
                     "missing_pieces" to (0 until meta.pieceCount).filter { !verified[it] },
                     "files" to meta.files.zip(files).map { (file, done) ->
-                        linkedMapOf("path" to file.path, "disk_path" to file.diskPath, "length" to file.length, "complete" to done)
+                        linkedMapOf<String, Any?>("path" to file.path, "disk_path" to file.diskPath, "length" to file.length, "complete" to done)
+                            .also { entry -> if (file.isPadding) entry["padding"] = true }
                     },
                 ),
             )
         } else {
             say("pieces:       ${verified.cardinality()} of ${meta.pieceCount} verified")
             for ((file, done) in meta.files.zip(files)) {
+                if (file.isPadding) continue
                 say("${if (done) "ok        " else "incomplete"}    ${file.path.joinToString("/")}")
             }
             out.println(if (complete) "complete" else "incomplete")

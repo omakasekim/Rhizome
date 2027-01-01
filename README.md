@@ -31,6 +31,7 @@ rhizome verify photos.torrent --dir seed --json
 | Extension protocol and metadata exchange, which make magnet links work | BEP 10, BEP 9 |
 | Peer exchange | BEP 11 |
 | Private torrents: no DHT and no peer exchange | BEP 27 |
+| Padding files | BEP 47 |
 
 ## How it works
 
@@ -40,6 +41,9 @@ rhizome verify photos.torrent --dir seed --json
   end, endgame mode lets peers race for the last blocks, and the losers get a `cancel`.
 - **Pipelining.** Up to 16 requests stay in flight per peer. Waiting for each 16 KiB block before asking
   for the next would cap throughput by latency rather than bandwidth.
+- **Silent peers.** Blocks a peer leaves undelivered for a minute are asked from others, and so is whatever
+  a peer still owed when it left or choked. A late block is still used.
+- **Padding files.** Files that only fill up a piece (BEP 47) are checked with the rest and never written.
 - **Lookups.** `get_peers` walks closer and closer to the target by XOR distance, asking three nodes at a
   time, and stops when the eight closest it knows have all answered.
 - **Routing table upkeep.** A full bucket keeps newcomers in a replacement cache. A contact that misses
@@ -71,6 +75,7 @@ rhizome verify photos.torrent --dir seed --json
 | A peer sends fake metadata for a magnet link | Metadata has to match the info hash before anything is parsed or written. |
 | A peer claims a piece index in the billions before a magnet's metadata is known | The index is checked against the most pieces any torrent can have, and the connection is closed. |
 | Strangers open connections and say nothing | Each has five seconds for its whole handshake, 256 may wait at once, and they do not take threads from running transfers. |
+| A peer requests data and never reads it | At most 16 blocks wait for one peer, and one that takes nothing for two minutes is disconnected. |
 | A peer requests a block outside a piece, or data while choked | The request is refused, and an out-of-range one closes the connection. |
 | A forged DHT reply | A reply has to come from the address that was asked and carry its transaction id. |
 | Fake nodes try to flood the routing table | A node joins the table only after answering a ping, and a full bucket keeps its live contacts. |
@@ -164,8 +169,9 @@ A long-running DHT node should call `node.startMaintenance()` to keep its routin
   values must round-trip to the same bytes.
 - The Bencode decoder and the message parser take random and truncated input.
 - Failures are provoked: folders that cannot be written, peers that stall or lie halfway through the
-  metadata, a hundred silent connections, and a DHT that is joined late. Each must end in an error or a
-  finished download, never in waiting forever.
+  metadata, peers that take requests and never answer, a hundred silent connections, and a DHT that is
+  joined late. Each must end in an error or a finished download, never in waiting forever.
+- A peer that asks for 62 MiB and reads none of it must be held to a few blocks and then disconnected.
 - Security checks were deliberately removed, one at a time, to confirm that the tests notice (done for an earlier version, not repeated since). Of the
   28 removed, 27 made the suite fail. The last is the check for `..` in file names, which a second rule
   also covers.

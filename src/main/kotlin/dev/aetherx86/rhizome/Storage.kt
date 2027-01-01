@@ -79,9 +79,10 @@ class PieceStore(
         var position = piece.toLong() * meta.pieceLength + begin
         var bufferOffset = 0
         var remaining = length
-        for ((index, file) in meta.files.withIndex()) {
+        for (index in firstFileAt(position) until meta.files.size) {
             if (remaining == 0) return
-            if (file.length == 0L || position >= file.offset + file.length) continue
+            val file = meta.files[index]
+            if (file.length == 0L) continue
             val inFile = position - file.offset
             val take = minOf(remaining.toLong(), file.length - inFile).toInt()
             action(index, inFile, bufferOffset, take)
@@ -91,17 +92,30 @@ class PieceStore(
         }
     }
 
+    /** The first file that ends after [position]. A torrent can have too many files to go through for each block. */
+    private fun firstFileAt(position: Long): Int {
+        var low = 0
+        var high = meta.files.size
+        while (low < high) {
+            val middle = (low + high) ushr 1
+            val file = meta.files[middle]
+            if (file.offset + file.length > position) high = middle else low = middle + 1
+        }
+        return low
+    }
+
     /** Creates empty files, so that a zero-length file in the torrent still exists on disk. */
     @Synchronized
     fun createEmptyFiles() {
         for ((index, file) in meta.files.withIndex()) {
-            if (file.length == 0L) open(index, true)
+            if (file.length == 0L && !file.isPadding) open(index, true)
         }
     }
 
     @Synchronized
     fun write(piece: Int, data: ByteArray) {
         forEachSpan(piece, 0, data.size) { index, inFile, offset, take ->
+            if (meta.files[index].isPadding) return@forEachSpan
             val file = requireNotNull(open(index, true))
             // What is left of a longer file of the same name is not part of the torrent.
             if (file.length() > meta.files[index].length) file.setLength(meta.files[index].length)
@@ -115,6 +129,7 @@ class PieceStore(
     fun read(piece: Int, begin: Int, length: Int): ByteArray? {
         val out = ByteArray(length)
         forEachSpan(piece, begin, length) { index, inFile, offset, take ->
+            if (meta.files[index].isPadding) return@forEachSpan
             val file = open(index, false) ?: return null
             if (file.length() < inFile + take) return null
             file.seek(inFile)
@@ -159,6 +174,9 @@ class PiecePicker(private val meta: Metainfo, have: BitSet, private val maxParti
         val received = BitSet(blocks)
         val requests = IntArray(blocks)
         val contributors = HashSet<Any>()
+
+        /** Whether no peer is asked for any of it at the moment. */
+        val isIdle: Boolean get() = requests.indices.none { requests[it] > 0 && !received[it] }
     }
 
     data class Block(val piece: Int, val begin: Int, val length: Int)
@@ -217,7 +235,7 @@ class PiecePicker(private val meta: Metainfo, have: BitSet, private val maxParti
                 }
             }
         }
-        if (partials.size < maxPartial) {
+        if (partials.size < maxPartial || partials.values.any { it.isIdle }) {
             var best = -1
             var bestCount = Int.MAX_VALUE
             var ties = 0
@@ -236,6 +254,12 @@ class PiecePicker(private val meta: Metainfo, have: BitSet, private val maxParti
                 i = peerHas.nextSetBit(i + 1)
             }
             if (best >= 0) {
+                // Pieces nobody is asked for any more must not keep this peer from what it does have. The one with
+                // the least to lose makes room. This peer has none of them, or it would have got a block above.
+                if (partials.size >= maxPartial) {
+                    partials.entries.filter { it.value.isIdle }.minByOrNull { it.value.received.cardinality() }
+                        ?.let { partials.remove(it.key) }
+                }
                 val partial = Partial(meta.pieceSize(best), blockCount(best))
                 partials[best] = partial
                 partial.requests[0]++
@@ -262,6 +286,12 @@ class PiecePicker(private val meta: Metainfo, have: BitSet, private val maxParti
         val partial = partials[block.piece] ?: return
         val i = block.begin / BLOCK_SIZE
         if (partial.requests[i] > 0) partial.requests[i]--
+        if (partial.received.isEmpty && partial.isIdle) partials.remove(block.piece)
+    }
+
+    /** Counts a block as asked for again, after [release]. */
+    fun claim(block: Block) {
+        partials[block.piece]?.let { it.requests[block.begin / BLOCK_SIZE]++ }
     }
 
     sealed interface Result {
@@ -274,7 +304,10 @@ class PiecePicker(private val meta: Metainfo, have: BitSet, private val maxParti
 
     /** Records a block that was requested. The caller must have checked that it was. */
     fun receive(piece: Int, begin: Int, data: ByteArray, from: Any): Result {
-        val partial = partials[piece] ?: return Result.Ignored
+        if (verified[piece]) return Result.Ignored
+        // A late block can belong to a piece that was given up in the meantime, and is still worth having.
+        if (piece !in partials && partials.size >= maxPartial) return Result.Ignored
+        val partial = partials.getOrPut(piece) { Partial(meta.pieceSize(piece), blockCount(piece)) }
         val i = begin / BLOCK_SIZE
         if (partial.received[i]) return Result.Ignored
         partial.received[i] = true
