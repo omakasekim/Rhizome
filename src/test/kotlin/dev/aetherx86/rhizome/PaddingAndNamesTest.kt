@@ -107,8 +107,12 @@ class PaddingAndNamesTest {
         assertFalse(".pad" in text, text)
         val (_, json) = runCli("verify", "$file", "--dir", "$target", "--json")
         assertTrue("\"padding\":true" in json, json)
-        Files.delete(target.resolve("t/b.bin"))
-        assertEquals(1, runCli("verify", "$file", "--dir", "$target").first)
+        // In a copy, since the client still has these files open and Windows does not delete an open file.
+        val copy = dir()
+        target.toFile().copyRecursively(copy.toFile(), overwrite = true)
+        assertEquals(0, runCli("verify", "$file", "--dir", "$copy").first)
+        Files.delete(copy.resolve("t/b.bin"))
+        assertEquals(1, runCli("verify", "$file", "--dir", "$copy").first)
     }
 
     @Test
