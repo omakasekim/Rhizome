@@ -3,6 +3,35 @@
 Versions follow this rule: a bug or security fix increments `0.0.X`, and new functionality
 or new platform support increments `0.X.0`.
 
+## [0.4.2] - 2027-01-02
+
+### Security
+
+- A peer that asked for blocks and never read them made the client hold up to 1,024 of them, 128 MiB for each
+  such connection. At most 16 blocks now wait for one peer, and at most 64 pieces of metadata. A peer that
+  takes nothing it is sent for as long as the idle timeout is disconnected.
+
+### Fixed
+
+- A download could stop for good while a seeder was connected:
+  - Peers that accept requests and never answer them, but keep the connection alive, held on to the blocks they
+    were asked for. Three of them were enough. Blocks are now taken back after a minute without any delivery.
+    Such a peer is asked again later, for one block at a time until it delivers.
+  - When a peer left or choked, what it had been asked for was not asked from peers that had nothing to do.
+  - Once 32 pieces were under way that the remaining peers did not have, no other piece was started. One that
+    nobody is asked for any more now makes room.
+- Torrents with padding files (BEP 47) were refused as having the same file twice, because all padding of one
+  size has the same name. Padding is now recognized and never written to disk. `info` and `verify` leave it
+  out, and their JSON marks it with `"padding": true`.
+- The same message refused torrents from programs that wrote names in an old encoding such as EUC-KR, when two
+  names looked the same once read as UTF-8. Names are now compared as bytes, and such files get numbered names.
+- `cancel` from a peer was ignored, and the blocks were sent anyway.
+- The peer id said 0.4.0. It now follows the version.
+
+### Changed
+
+- Reading a block no longer goes through every file before it.
+
 ## [0.4.1] - 2026-12-24
 
 ### Security

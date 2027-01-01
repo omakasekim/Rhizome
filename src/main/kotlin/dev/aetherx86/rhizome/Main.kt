@@ -15,7 +15,7 @@ import java.nio.file.Paths
 import java.util.BitSet
 import kotlin.system.exitProcess
 
-const val RHIZOME_VERSION = "0.4.1"
+const val RHIZOME_VERSION = "0.4.2"
 
 private val USAGE = """
     usage: rhizome <command> [options]
